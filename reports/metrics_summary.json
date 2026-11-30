@@ -1,0 +1,366 @@
+{
+  "repo": "/home/luska/Documents/projects/Maestro/projects/message_integration",
+  "offline": false,
+  "total_prs": 16,
+  "verdict_counts": {
+    "REQUEST_CHANGES": 16
+  },
+  "total_latency_ms": 526271.42,
+  "total_prompt_tokens": 659822,
+  "total_completion_tokens": 58766,
+  "total_redactions": 45,
+  "prs": [
+    {
+      "pr_number": 1,
+      "date": "2026-07-30",
+      "title": "Merge pull request #1 from LucasDuarte026/develop",
+      "thread_id": "replay-pr-1",
+      "test_battery": "no_tests_found",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 31365.24,
+      "prompt_tokens": 36278,
+      "completion_tokens": 3725,
+      "redactions": 4,
+      "redaction_counts": {
+        "email": 2,
+        "cpf": 0,
+        "url_credentials": 2,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 2,
+      "date": "2026-08-01",
+      "title": "Merge pull request #2 from LucasDuarte026/2_fase",
+      "thread_id": "replay-pr-2",
+      "test_battery": "no_tests_found",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 33238.01,
+      "prompt_tokens": 30891,
+      "completion_tokens": 3855,
+      "redactions": 2,
+      "redaction_counts": {
+        "email": 1,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 3,
+      "date": "2026-08-07",
+      "title": "Merge pull request #3 from LucasDuarte026/feature/email-enhancements-and-tools",
+      "thread_id": "replay-pr-3",
+      "test_battery": "no_tests_found",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 39801.42,
+      "prompt_tokens": 32316,
+      "completion_tokens": 3868,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 4,
+      "date": "2026-08-08",
+      "title": "Merge pull request #4 from LucasDuarte026/tests/sentry-update",
+      "thread_id": "replay-pr-4",
+      "test_battery": "no_tests_found",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 17,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 41994.91,
+      "prompt_tokens": 32906,
+      "completion_tokens": 4956,
+      "redactions": 3,
+      "redaction_counts": {
+        "email": 2,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 5,
+      "date": "2026-08-09",
+      "title": "Merge pull request #5 from LucasDuarte026/safety/time-robustness",
+      "thread_id": "replay-pr-5",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 34968.02,
+      "prompt_tokens": 33993,
+      "completion_tokens": 4106,
+      "redactions": 4,
+      "redaction_counts": {
+        "email": 2,
+        "cpf": 1,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 6,
+      "date": "2026-08-10",
+      "title": "Merge pull request #6 from LucasDuarte026/chore/antigravity-agents-migration",
+      "thread_id": "replay-pr-6",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 30763.63,
+      "prompt_tokens": 77584,
+      "completion_tokens": 3464,
+      "redactions": 2,
+      "redaction_counts": {
+        "email": 1,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 7,
+      "date": "2026-08-17",
+      "title": "Merge pull request #7 from LucasDuarte026/chore/antigravity-agents-migration",
+      "thread_id": "replay-pr-7",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 31786.79,
+      "prompt_tokens": 46154,
+      "completion_tokens": 3942,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 8,
+      "date": "2026-08-17",
+      "title": "Merge pull request #8 from LucasDuarte026/chore/release-v6.5.2",
+      "thread_id": "replay-pr-8",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 8,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 24950.45,
+      "prompt_tokens": 26453,
+      "completion_tokens": 2852,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 9,
+      "date": "2026-11-18",
+      "title": "Merge pull request #9 from LucasDuarte026/release/v6.6.0",
+      "thread_id": "replay-pr-9",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 30960.77,
+      "prompt_tokens": 51037,
+      "completion_tokens": 3916,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 10,
+      "date": "2026-11-20",
+      "title": "Merge pull request #10 from LucasDuarte026/release/v6.7.0",
+      "thread_id": "replay-pr-10",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 11,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 37959.41,
+      "prompt_tokens": 53714,
+      "completion_tokens": 3833,
+      "redactions": 4,
+      "redaction_counts": {
+        "email": 3,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 11,
+      "date": "2026-11-21",
+      "title": "Merge pull request #11 from LucasDuarte026/feat/devsecops-and-telemetry-v6.8.0",
+      "thread_id": "replay-pr-11",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 9,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 28004.8,
+      "prompt_tokens": 27340,
+      "completion_tokens": 3184,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 12,
+      "date": "2026-11-21",
+      "title": "Merge pull request #12 from LucasDuarte026/feat/devsecops-and-telemetry-v6.8.0",
+      "thread_id": "replay-pr-12",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 32491.27,
+      "prompt_tokens": 47367,
+      "completion_tokens": 3871,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 13,
+      "date": "2026-11-21",
+      "title": "Merge pull request #13 from LucasDuarte026/release/v7.0.0-official-launch",
+      "thread_id": "replay-pr-13",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 36835.07,
+      "prompt_tokens": 47375,
+      "completion_tokens": 3872,
+      "redactions": 2,
+      "redaction_counts": {
+        "email": 1,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 14,
+      "date": "2026-11-22",
+      "title": "Merge pull request #14 from LucasDuarte026/release/v7.1.0-postgres-and-sentry-metrics",
+      "thread_id": "replay-pr-14",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 10,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 37471.74,
+      "prompt_tokens": 50161,
+      "completion_tokens": 3948,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 15,
+      "date": "2026-11-24",
+      "title": "Merge pull request #15 from LucasDuarte026/release/v7.1.1-deliverability-certification-docs",
+      "thread_id": "replay-pr-15",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 8,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 25104.18,
+      "prompt_tokens": 32921,
+      "completion_tokens": 2892,
+      "redactions": 16,
+      "redaction_counts": {
+        "email": 15,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    },
+    {
+      "pr_number": 16,
+      "date": "2026-11-25",
+      "title": "Merge pull request #16 from LucasDuarte026/release/v7.1.1-deliverability-certification-docs",
+      "thread_id": "replay-pr-16",
+      "test_battery": "failed",
+      "verdict": "REQUEST_CHANGES",
+      "findings_count": 6,
+      "models_used": [
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "latency_ms": 28575.71,
+      "prompt_tokens": 33332,
+      "completion_tokens": 2482,
+      "redactions": 1,
+      "redaction_counts": {
+        "email": 0,
+        "cpf": 0,
+        "url_credentials": 1,
+        "secret": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-11-30 (Dual-Mode LangGraph PR Reviewer, Deterministic Verification Harness, 2-Layer Hybrid RAG & 16-PR Empirical Time-Travel Validation - STABLE)
+
+### Release Status: **STABLE**
+
+### Added (Core Architecture & LangGraph Orchestration)
+- **Dual-Mode Git Snapshot & Smart Diff Budgeting ([`src/pr_analyser/git_loader/time_travel.py`](../src/pr_analyser/git_loader/time_travel.py)):**
+  - Implemented `list_merged_prs`, `build_diff_for_range`, `open_pr_snapshot`, and `open_ref_snapshot` using detached temporary `git worktree` checkouts in `/tmp/` with guaranteed `finally` cleanup (`worktree remove --force`, `shutil.rmtree`, `worktree prune`).
+  - Added Smart Diff Budgeting preserving full `--numstat`/`--name-status` metadata across all changed files while filtering bulk vendor/compiled paths (`.agents_export/`, `agents_corporativo*`, `html_compiled/`, `.coverage`, minified assets) and prioritizing `src/`, `scripts/`, `Dockerfile*`, `requirements.txt`, and `tests/` within `max_diff_chars=24000`.
+- **Deterministic Verification Harness ([`src/pr_analyser/harness/runner.py`](../src/pr_analyser/harness/runner.py)):**
+  - Implemented `DeterministicHarnessRunner` executing `pytest` (or parsing CI `--junit-xml`), Semgrep SAST (`config/semgrep_rules.yml`), TruffleHog verified secret scans, SkillSpector skill audits (`--no-llm`), Python AST Hexagonal boundary checks on `src/domain/`, and governance warnings.
+  - Added graceful `no_tests_found` detection for early snapshots lacking a `tests/` directory.
+- **2-Layer Hybrid RAG Engine ([`src/pr_analyser/rag/`](../src/pr_analyser/rag/README.md)):**
+  - Built `RulesVectorIndex` with heading-based Markdown chunking, L2-normalized TF-IDF (`ngram_range=(1, 2)`, `sublinear_tf=True`) cosine similarity, and JSON + float32 SQLite persistence (zero `pickle` deserialization).
+  - Built `SnapshotCodeSearch` with strict `Path.resolve().is_relative_to(worktree_path)` path-traversal blocking, lexical keyword search, and `SyntaxError`-tolerant Python AST inspection confined to the active snapshot.
+- **Maestro-Style Cascading LLM Client ([`src/pr_analyser/llm/client.py`](../src/pr_analyser/llm/client.py)):**
+  - Implemented `CascadingLLMClient` across external NVIDIA Integrate endpoints (`nvidia/nemotron-3.5-super-vl-120b-a12b` -> `mistralai/mistral-large-4-1t-a52b` -> `nvidia/nemotron-3.5-lightning-30b-a3b` -> `z-ai/glm-5.3-flash`) plus optional `OPENAI_API_KEY` + `PR_ANALYSER_LLM_MODEL` override.
+  - Added `extract_json_payload` (`<think>` block and Markdown fence stripping), Pydantic v2 schema retries, `chat_template_kwargs.enable_thinking=False` support on Nemotron models, and `DeterministicHeuristicLLMClient` for offline mode.
+- **Stateful LangGraph Workflow ([`src/pr_analyser/graph/`](../src/pr_analyser/graph/README.md)):**
+  - Implemented `StateGraph(PRAnalyserState)` with `Annotated[list, operator.add]` reducers (`specialist_outputs`, `telemetry_events`), parallel `Send("specialist_worker", ...)` map-reduce across `security`, `architecture`, and `testing` domains, bounded `validator_node` citation retry loop (`max_validation_retries=2`), **Hard Harness Override** blocking `APPROVE` on failing tests or `CRITICAL`/`HIGH` findings, `SqliteSaver` durable checkpoints, and `interrupt()` / `Command(resume=...)` Human-in-the-Loop gates.
+
+### Added (Dual-Mode CLI, GitHub Actions & Golden-Set Evals)
+- **Sticky PR Comment Formatter & Idempotent GitHub Poster ([`src/pr_analyser/publishers/`](../src/pr_analyser/publishers/README.md)):**
+  - Implemented `render_sticky_pr_comment` (`<!-- pr-analyser-sticky-comment -->`) featuring verdict badges, explicit **GitHub Actions & Test Battery Status** table, severity-sorted findings, specialist summaries, and Zero-PII telemetry audit.
+  - Implemented `GitHubCommentPoster.upsert_pr_comment` supporting `--dry-run` output and idempotent `GET` -> `PATCH` / `POST` comment updates against GitHub REST API v2022-11-28.
+- **Dual-Mode CLI & CI/CD Workflows ([`src/pr_analyser/cli.py`](../src/pr_analyser/cli.py), [`.github/workflows/pr_analyser.yml`](../.github/workflows/pr_analyser.yml), [`templates/message_integration_pr_analyser.yml`](../templates/message_integration_pr_analyser.yml)):**
+  - Exposed `replay`, `ci-comment` (with `--junit-xml`, `--post`, `--fail-on-changes-requested`), `hitl-demo`, and `inspect-thread` commands.
+  - Added GitHub PR template ([`.github/pull_request_template.md`](../.github/pull_request_template.md)) and automated release note categories ([`.github/release.yml`](../.github/release.yml)).
+- **Comprehensive Test & Golden-Set Eval Suite ([`tests/`](../tests/evals/test_golden_set.py)):**
+  - Verified **77 passing tests** across `F01`–`F04` and **6 Golden-Set Evals** (SQLi, LGPD PII leak, Hexagonal violation, Hard Harness Override on failing `pytest`, hallucinated citation self-correction, and clean PR approval) with **89% statement coverage** across `src/pr_analyser/`.
+
+### Security & Governance (4-Layer DevSecOps & LGPD Zero-PII)
+- **Outbound & Output Zero-PII Trust Boundaries ([`src/pr_analyser/security/pii_redactor.py`](../src/pr_analyser/security/pii_redactor.py), [`SECURITY.md`](../SECURITY.md)):**
+  - Deterministic redaction of emails, Brazilian CPFs, API/Bearer tokens, Discord webhooks, and URL credentials before outbound LLM calls and before PR comment publishing, plus prompt-injection detection (`injection_warnings`).
+- **4-Layer DevSecOps Audit Pipeline ([`scripts/security_audit.sh`](../scripts/security_audit.sh), [`Makefile`](../Makefile)):**
+  - Added `make security-audit`, `make security-quick`, `make security-secrets` (`TruffleHog`), `make security-sast` (`Semgrep` with [`config/semgrep_rules.yml`](../config/semgrep_rules.yml)), `make security-infra` (`Trivy` on `uv.lock` and workflow YAMLs), and `make security-skills` (`SkillSpector` with verified baseline).
+- **Consultative Version Control Copilot & Module SDD Parity ([`.agents/skills/my_version_control/SKILL.md`](../.agents/skills/my_version_control/SKILL.md)):**
+  - Adapted consultative Git copilot enforcing pre-commit/pre-push DevSecOps gates, SemVer `VERSION` + `docs/CHANGELOG.md` synchronization, and local module `README.md` Zero Doc-Drift across all `src/pr_analyser/` packages and `scripts/`.
+
+### Empirical Validation & Telemetry (`PR #1` -> `PR #16` on `message_integration_YAMPI`)
+- **Live 16-PR Time-Travel Replay ([`reports/message_integration_timeline.md`](../reports/message_integration_timeline.md), [`reports/metrics_summary.json`](../reports/metrics_summary.json)):**
+  - Replayed all 16 historical PRs chronologically in `526.27s` (`659,822` prompt / `58,766` completion tokens, `45` Zero-PII redactions, zero target-repo mutations).
+  - Flagged missing tests and missing Sentry Zero-PII guards from PR `#1` onward and uncovered real CI portability gaps (`pedidos.json` and gitignored `SKILL.md`) in clean worktrees, plus live `hitl-demo` pause/resume verification on PR `#12` ([`reports/hitl_demo_pr_12.md`](../reports/hitl_demo_pr_12.md)).
+
+## [0.1.0] - 2026-11-30 (Initial Project Harness & SDD Foundation)
+- Established 5-Subsystem Harness (`GEMINI.md`, `SESSION_HANDOFF.md`, `feature_list.json`, `init.sh`) and SDD contracts (`docs/architecture.md`, `docs/sdd_specs.md`, `docs/testing_guidelines.md`).

@@ -1,0 +1,45 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+    authors:
+      - dependabot[bot]
+      - github-actions[bot]
+  categories:
+    - title: "Security, LGPD & DevSecOps"
+      labels:
+        - security
+        - devsecops
+        - lgpd
+        - vulnerability
+    - title: "LangGraph & Agentic Core"
+      labels:
+        - langgraph
+        - rag
+        - harness
+        - llm
+    - title: "Features & CLI / CI Integration"
+      labels:
+        - feature
+        - enhancement
+        - cli
+        - ci
+    - title: "Bug Fixes & Hardening"
+      labels:
+        - bug
+        - fix
+        - hotfix
+    - title: "Documentation & SDD"
+      labels:
+        - documentation
+        - docs
+    - title: "Maintenance & Dependencies"
+      labels:
+        - chore
+        - refactor
+        - dependencies
+    - title: "Other Changes"
+      labels:
+        - "*"

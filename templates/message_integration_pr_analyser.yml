@@ -1,0 +1,54 @@
+name: PR_analyser Automated PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-analyser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install target test dependencies and run pytest
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install pytest
+          mkdir -p reports
+          pytest --junitxml=reports/pytest.xml || true
+
+      - name: Install PR_analyser
+        run: |
+          git clone --depth 1 https://github.com/${{ github.repository_owner }}/PR_analyser.git /tmp/pr_analyser
+          python -m venv /tmp/pr_analyser/.venv
+          /tmp/pr_analyser/.venv/bin/pip install -r /tmp/pr_analyser/requirements.txt
+          /tmp/pr_analyser/.venv/bin/pip install -e /tmp/pr_analyser --no-deps
+
+      - name: Analyze PR and post sticky comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          /tmp/pr_analyser/.venv/bin/python -m pr_analyser.cli ci-comment \
+            --repo . \
+            --base-ref "${{ github.event.pull_request.base.sha }}" \
+            --head-ref "${{ github.event.pull_request.head.sha }}" \
+            --pr-number "${{ github.event.pull_request.number }}" \
+            --junit-xml reports/pytest.xml \
+            --out-file reports/ci_comment.md \
+            --post \
+            --fail-on-changes-requested

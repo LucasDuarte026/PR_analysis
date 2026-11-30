@@ -1,0 +1,959 @@
+"""Independent QA & Spec Compliance tests for Stage F03 (REQ-06, REQ-07, REQ-08, REQ-09)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, TypeVar
+
+import httpx
+import pytest
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
+from pydantic import BaseModel
+
+from pr_analyser.graph.nodes import _is_valid_citation, validator_node
+from pr_analyser.graph.workflow import build_pr_analyser_graph
+from pr_analyser.llm.client import (
+    CascadingLLMClient,
+    DeterministicHeuristicLLMClient,
+    LLMProtocol,
+    ModelEndpointConfig,
+    extract_json_payload,
+)
+from pr_analyser.rag.rules_index import RulesVectorIndex
+from pr_analyser.schemas import Finding, PRVerdict, SpecialistReport, TelemetryMetrics
+
+T = TypeVar("T", bound=BaseModel)
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Mock Fakes
+# ---------------------------------------------------------------------------
+
+
+class _FakeHTTPResponse:
+    def __init__(self, status_code: int, body: dict[str, Any] | None = None) -> None:
+        self.status_code = status_code
+        self._body = body or {}
+
+    def json(self) -> dict[str, Any]:
+        return self._body
+
+
+def _build_rules_index(tmp_path: Path) -> RulesVectorIndex:
+    kb_dir = tmp_path / "kb"
+    kb_dir.mkdir(parents=True, exist_ok=True)
+    (kb_dir / "security_lgpd.md").write_text(
+        "# LGPD Scrubbing\nNever send raw email or CPF to LLMs or Sentry.\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "architecture_hexagonal.md").write_text(
+        "# Hexagonal Ports\nDomain modules must not import concrete HTTP or SQL adapters.\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "testing_ci.md").write_text(
+        "# CI Test Battery\nEvery src/ change requires pytest coverage and green CI.\n",
+        encoding="utf-8",
+    )
+    index = RulesVectorIndex(tmp_path / "rules.sqlite3")
+    index.build_from_directory(kb_dir)
+    return index
+
+
+def _base_harness_report(
+    pytest_status: str = "passed",
+    pytest_summary: str = "4 passed in 0.12s",
+    has_blocking_failures: bool = False,
+) -> dict[str, Any]:
+    return {
+        "pytest_result": {
+            "name": "pytest",
+            "status": pytest_status,
+            "summary": pytest_summary,
+            "duration_ms": 120,
+            "findings": [],
+        },
+        "semgrep_result": {
+            "name": "semgrep",
+            "status": "passed",
+            "summary": "0 findings.",
+            "duration_ms": 10,
+            "findings": [],
+        },
+        "secrets_result": {
+            "name": "trufflehog",
+            "status": "passed",
+            "summary": "0 verified secrets.",
+            "duration_ms": 10,
+            "findings": [],
+        },
+        "skills_result": {
+            "name": "skillspector",
+            "status": "skipped",
+            "summary": "No skills.",
+            "duration_ms": 1,
+            "findings": [],
+        },
+        "architecture_checks": {
+            "name": "architecture_ast",
+            "status": "passed",
+            "summary": "0 violations.",
+            "duration_ms": 5,
+            "findings": [],
+        },
+        "governance_warnings": [],
+        "has_blocking_failures": has_blocking_failures,
+    }
+
+
+class _RecordingLLM:
+    """Configurable mock implementing LLMProtocol that tracks calls and prompts."""
+
+    def __init__(
+        self,
+        judge_responses: list[PRVerdict] | None = None,
+    ) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.specialist_domains_seen: list[str] = []
+        self.judge_calls: int = 0
+        self._judge_responses = list(judge_responses or [])
+
+    def generate_structured(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        node_name: str = "llm",
+        max_parse_retries: int = 2,
+    ) -> tuple[T, TelemetryMetrics]:
+        del max_parse_retries
+        self.calls.append(
+            {
+                "node_name": node_name,
+                "response_model": response_model.__name__,
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+            }
+        )
+
+        if response_model is SpecialistReport or response_model.__name__ == "SpecialistReport":
+            domain = node_name.split(":", 1)[-1] if ":" in node_name else "security"
+            self.specialist_domains_seen.append(domain)
+            report = SpecialistReport(
+                domain=domain,  # type: ignore[arg-type]
+                summary=f"{domain} specialist completed cleanly.",
+                findings=[],
+                confidence=0.95,
+            )
+            metrics = TelemetryMetrics(
+                node_name=node_name,
+                model_used="mock-specialist-model",
+                latency_ms=12.5,
+                prompt_tokens=100,
+                completion_tokens=40,
+                fallback_used=False,
+                redaction_counts={"email": 0, "cpf": 0, "url_credentials": 0, "secret": 0},
+            )
+            return response_model.model_validate(report.model_dump()), metrics
+
+        if response_model is PRVerdict or response_model.__name__ == "PRVerdict":
+            idx = min(self.judge_calls, len(self._judge_responses) - 1)
+            self.judge_calls += 1
+            verdict = self._judge_responses[idx]
+            metrics = TelemetryMetrics(
+                node_name=node_name,
+                model_used="mock-judge-model",
+                latency_ms=15.0,
+                prompt_tokens=200,
+                completion_tokens=60,
+                fallback_used=False,
+                redaction_counts={"email": 0, "cpf": 0, "url_credentials": 0, "secret": 0},
+            )
+            return response_model.model_validate(verdict.model_dump()), metrics
+
+        raise ValueError(f"Unsupported model: {response_model}")
+
+
+# ---------------------------------------------------------------------------
+# 1. extract_json_payload (REQ-06)
+# ---------------------------------------------------------------------------
+
+
+def test_extract_json_payload_strips_think_and_code_fences() -> None:
+    raw = (
+        "<think>\nLet me analyze this carefully.\n"
+        '{"not": "this_inside_think"}\n</think>\n\n'
+        "Here is the structured output:\n"
+        "```json\n"
+        '{\n  "domain": "security",\n  "summary": "Clean",\n'
+        '  "findings": [],\n  "confidence": 0.9\n}\n'
+        "```\n"
+        "Done."
+    )
+    parsed = extract_json_payload(raw)
+    assert parsed["domain"] == "security"
+    assert parsed["confidence"] == 0.9
+
+
+def test_extract_json_payload_outermost_braces_without_fences() -> None:
+    raw = (
+        "<THINK>internal thoughts</THINK>"
+        'Preface text {"verdict": "APPROVE", "nested": {"ok": true}} trailing prose'
+    )
+    parsed = extract_json_payload(raw)
+    assert parsed == {"verdict": "APPROVE", "nested": {"ok": True}}
+
+
+@pytest.mark.parametrize(
+    "bad_input",
+    [
+        "",
+        "   \n\t  ",
+        "<think>only reasoning, no payload</think>",
+        "This is plain text with no JSON object at all.",
+        "[1, 2, 3]",
+        "{invalid json: missing quotes}",
+    ],
+)
+def test_extract_json_payload_raises_value_error_on_empty_or_garbage(bad_input: str) -> None:
+    with pytest.raises(ValueError):
+        extract_json_payload(bad_input)
+
+
+# ---------------------------------------------------------------------------
+# 2. CascadingLLMClient (REQ-06 & Trust Boundary)
+# ---------------------------------------------------------------------------
+
+
+def test_cascading_client_zero_pii_boundary_scrubs_before_http_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_PRIMARY_KEY", "nvapi-primarySecretKey999999")
+    captured_payloads: list[dict[str, Any]] = []
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        captured_payloads.append(json)
+        return _FakeHTTPResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"domain": "security", "summary": "Scrubbed OK", '
+                                '"findings": [], "confidence": 0.91}'
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 111, "completion_tokens": 22},
+            },
+        )
+
+    client = CascadingLLMClient(
+        endpoints=[
+            ModelEndpointConfig(
+                model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+                api_key_env="TEST_PRIMARY_KEY",
+                fallback_env=None,
+                disable_thinking=True,
+            )
+        ],
+        http_post=fake_post,
+        env_files=[],
+    )
+
+    result, metrics = client.generate_structured(
+        system_prompt="Review contact maria.silva@empresa.com.br before replying.",
+        user_prompt=(
+            "Diff:\n"
+            'cpf = "123.456.789-01"\n'
+            'token = "ghp_abcdef1234567890"\n'
+            'db = "postgresql://admin:s3cr3t@db.internal:5432/app"\n'
+        ),
+        response_model=SpecialistReport,
+        node_name="specialist:security",
+    )
+
+    assert isinstance(result, SpecialistReport)
+    assert len(captured_payloads) == 1
+    sent_blob = json.dumps(captured_payloads[0])
+
+    assert "maria.silva@empresa.com.br" not in sent_blob
+    assert "123.456.789-01" not in sent_blob
+    assert "ghp_abcdef1234567890" not in sent_blob
+    assert "s3cr3t" not in sent_blob
+    assert "[REDACTED_EMAIL]" in sent_blob
+    assert "[REDACTED_CPF]" in sent_blob
+    assert "[REDACTED_SECRET]" in sent_blob
+    assert "[REDACTED_CREDENTIALS]" in sent_blob
+
+    assert captured_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert metrics.redaction_counts["email"] == 1
+    assert metrics.redaction_counts["cpf"] == 1
+    assert metrics.redaction_counts["secret"] == 1
+    assert metrics.redaction_counts["url_credentials"] == 1
+    assert metrics.fallback_used is False
+    assert metrics.prompt_tokens == 111
+    assert metrics.completion_tokens == 22
+
+
+def test_cascading_client_primary_503_and_null_content_cascade_to_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_KEY_1", "nvapi-keyOne123456")
+    monkeypatch.setenv("TEST_KEY_2", "nvapi-keyTwo123456")
+    monkeypatch.setenv("TEST_KEY_3", "nvapi-keyThree123456")
+
+    seen_models: list[str] = []
+    seen_payloads: list[dict[str, Any]] = []
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        model = json["model"]
+        seen_models.append(model)
+        seen_payloads.append(json)
+
+        if model == "primary-503":
+            return _FakeHTTPResponse(503, {"error": "Service Unavailable"})
+        if model == "secondary-null":
+            return _FakeHTTPResponse(200, {"choices": [{"message": {"content": None}}]})
+        return _FakeHTTPResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                "<think>Checking specialist evidence</think>\n"
+                                "```json\n"
+                                '{"domain": "architecture", "summary": "Fallback succeeded", '
+                                '"findings": [], "confidence": 0.88}\n'
+                                "```"
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 30},
+            },
+        )
+
+    client = CascadingLLMClient(
+        endpoints=[
+            ModelEndpointConfig(
+                model="primary-503",
+                api_key_env="TEST_KEY_1",
+                fallback_env=None,
+                disable_thinking=True,
+            ),
+            ModelEndpointConfig(
+                model="secondary-null",
+                api_key_env="TEST_KEY_2",
+                fallback_env=None,
+                disable_thinking=False,
+            ),
+            ModelEndpointConfig(
+                model="fallback-model-3",
+                api_key_env="TEST_KEY_3",
+                fallback_env=None,
+                disable_thinking=True,
+            ),
+        ],
+        http_post=fake_post,
+        env_files=[],
+    )
+
+    report, metrics = client.generate_structured(
+        system_prompt="Architecture review",
+        user_prompt="Clean diff",
+        response_model=SpecialistReport,
+        node_name="specialist:architecture",
+    )
+
+    assert seen_models == ["primary-503", "secondary-null", "fallback-model-3"]
+    assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in seen_payloads[1]
+    assert seen_payloads[2]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    assert isinstance(report, SpecialistReport)
+    assert report.domain == "architecture"
+    assert report.summary == "Fallback succeeded"
+    assert metrics.fallback_used is True
+    assert metrics.model_used == "fallback-model-3"
+
+
+def test_cascading_client_raises_runtime_error_without_leaking_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_one = "nvapi-doNotLeakPrimaryKey98765"
+    secret_two = "sk-proj-doNotLeakSecondaryKey98765"
+    monkeypatch.setenv("TEST_FAIL_1", secret_one)
+    monkeypatch.setenv("TEST_FAIL_2", secret_two)
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        if json["model"] == "ep-1":
+            raise httpx.ConnectError(f"Connection failed using {secret_one}")
+        return _FakeHTTPResponse(502, {"error": "Bad Gateway"})
+
+    client = CascadingLLMClient(
+        endpoints=[
+            ModelEndpointConfig(
+                model="ep-1",
+                api_key_env="TEST_FAIL_1",
+                fallback_env=None,
+            ),
+            ModelEndpointConfig(
+                model="ep-2",
+                api_key_env="TEST_FAIL_2",
+                fallback_env=None,
+            ),
+        ],
+        http_post=fake_post,
+        env_files=[],
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        client.generate_structured(
+            system_prompt="sys",
+            user_prompt="usr",
+            response_model=SpecialistReport,
+            node_name="specialist:testing",
+        )
+
+    msg = str(exc_info.value)
+    assert "All 2 LLM endpoint(s) failed" in msg
+    assert secret_one not in msg
+    assert secret_two not in msg
+    assert "[REDACTED_SECRET]" in msg
+
+
+# ---------------------------------------------------------------------------
+# 3. DeterministicHeuristicLLMClient (REQ-06)
+# ---------------------------------------------------------------------------
+
+
+def test_deterministic_heuristic_client_returns_valid_specialist_and_verdict() -> None:
+    client = DeterministicHeuristicLLMClient()
+    assert isinstance(client, LLMProtocol)
+
+    harness = _base_harness_report(
+        pytest_status="failed",
+        pytest_summary="1 failed, 2 passed",
+        has_blocking_failures=True,
+    )
+    user_prompt = (
+        "Domain: testing\n"
+        '<!-- JSON:changed_files -->\n```json\n["src/app.py"]\n```\n'
+        f"<!-- JSON:harness_report -->\n```json\n{json.dumps(harness)}\n```\n"
+        '<!-- JSON:injection_warnings -->\n```json\n[]\n```\n'
+    )
+
+    spec_report, spec_metrics = client.generate_structured(
+        system_prompt="Specialist domain: testing",
+        user_prompt=user_prompt,
+        response_model=SpecialistReport,
+        node_name="specialist:testing",
+    )
+    assert isinstance(spec_report, SpecialistReport)
+    assert spec_report.domain == "testing"
+    assert any(f.severity == "HIGH" for f in spec_report.findings)
+    assert spec_metrics.model_used == "deterministic-heuristic"
+
+    judge_prompt = (
+        '<!-- JSON:changed_files -->\n```json\n["src/app.py"]\n```\n'
+        f"<!-- JSON:harness_report -->\n```json\n{json.dumps(harness)}\n```\n"
+        f"<!-- JSON:specialist_outputs -->\n```json\n{json.dumps([spec_report.model_dump()])}\n```"
+    )
+
+    verdict, judge_metrics = client.generate_structured(
+        system_prompt="Judge PR",
+        user_prompt=judge_prompt,
+        response_model=PRVerdict,
+        node_name="judge",
+    )
+    assert isinstance(verdict, PRVerdict)
+    assert verdict.verdict == "REQUEST_CHANGES"
+    assert verdict.test_battery_status == "failed"
+    assert judge_metrics.model_used == "deterministic-heuristic"
+
+
+# ---------------------------------------------------------------------------
+# 4. LangGraph Fan-Out / Fan-In (REQ-07)
+# ---------------------------------------------------------------------------
+
+
+def test_graph_parallel_fan_out_fan_in_accumulates_three_specialists_and_telemetry(
+    tmp_path: Path,
+) -> None:
+    rules_index = _build_rules_index(tmp_path)
+    wt = tmp_path / "wt"
+    (wt / "src").mkdir(parents=True)
+    (wt / "src" / "service.py").write_text("def run() -> int:\n    return 42\n", encoding="utf-8")
+
+    mock_llm = _RecordingLLM(
+        judge_responses=[
+            PRVerdict(
+                verdict="APPROVE",
+                summary="Looks solid.",
+                test_battery_status="passed",
+                test_battery_summary="4 passed in 0.12s",
+                findings=[],
+                specialist_summaries={
+                    "security": "Clean",
+                    "architecture": "Clean",
+                    "testing": "Clean",
+                },
+            )
+        ]
+    )
+
+    graph = build_pr_analyser_graph(llm_client=mock_llm, rules_index=rules_index)
+    result = graph.invoke(
+        {
+            "pr_meta": {"pr_number": 7, "title": "Add service"},
+            "worktree_path": str(wt),
+            "changed_files": ["src/service.py"],
+            "raw_diff": "diff --git a/src/service.py b/src/service.py\n+def run(): return 42\n",
+            "harness_report": _base_harness_report(pytest_status="passed"),
+            "require_human_approval": False,
+        }
+    )
+
+    assert len(result["specialist_outputs"]) == 3
+    assert {item["domain"] for item in result["specialist_outputs"]} == {
+        "security",
+        "architecture",
+        "testing",
+    }
+    assert len(result["telemetry_events"]) == 4
+    assert {ev["node_name"] for ev in result["telemetry_events"]} == {
+        "specialist:security",
+        "specialist:architecture",
+        "specialist:testing",
+        "judge",
+    }
+    assert result["judge_verdict"]["verdict"] == "APPROVE"
+    assert "<!-- pr-analyser-sticky-comment -->" in result["final_comment_md"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Validator Retry Loop & Path Pruning (REQ-08)
+# ---------------------------------------------------------------------------
+
+
+def test_validator_retries_on_hallucinated_path_and_accepts_corrected_citation(
+    tmp_path: Path,
+) -> None:
+    rules_index = _build_rules_index(tmp_path)
+    hallucinated = PRVerdict(
+        verdict="COMMENT",
+        summary="Found potential issue.",
+        test_battery_status="passed",
+        test_battery_summary="4 passed",
+        findings=[
+            Finding(
+                severity="MEDIUM",
+                domain="architecture",
+                file_path="src/ghost_hallucinated.py",
+                line=12,
+                title="Ghost finding",
+                evidence="Hallucinated path.",
+                recommendation="Check path.",
+            )
+        ],
+        specialist_summaries={},
+    )
+    corrected = PRVerdict(
+        verdict="COMMENT",
+        summary="Corrected citation path.",
+        test_battery_status="passed",
+        test_battery_summary="4 passed",
+        findings=[
+            Finding(
+                severity="MEDIUM",
+                domain="architecture",
+                file_path="src/real_file.py",
+                line=12,
+                title="Real finding",
+                evidence="Grounded in diff.",
+                recommendation="Refactor helper.",
+            )
+        ],
+        specialist_summaries={},
+    )
+
+    mock_llm = _RecordingLLM(judge_responses=[hallucinated, corrected])
+    graph = build_pr_analyser_graph(llm_client=mock_llm, rules_index=rules_index)
+    result = graph.invoke(
+        {
+            "pr_meta": {"pr_number": 8, "title": "Refactor module"},
+            "changed_files": ["src/real_file.py"],
+            "raw_diff": "+def helper(): pass",
+            "harness_report": _base_harness_report(pytest_status="passed"),
+            "require_human_approval": False,
+        }
+    )
+
+    assert mock_llm.judge_calls == 2
+    assert result["validation_attempts"] == 2
+    assert result["validation_errors"] == []
+    assert [f["file_path"] for f in result["judge_verdict"]["findings"]] == ["src/real_file.py"]
+
+    judge_prompts_received = [
+        c["user_prompt"] for c in mock_llm.calls if c["response_model"] == "PRVerdict"
+    ]
+    assert "src/ghost_hallucinated.py" in judge_prompts_received[1]
+
+
+def test_validator_prunes_hallucinated_paths_when_retries_exhausted(tmp_path: Path) -> None:
+    rules_index = _build_rules_index(tmp_path)
+    stubborn_hallucinated = PRVerdict(
+        verdict="COMMENT",
+        summary="Stubborn hallucination.",
+        test_battery_status="passed",
+        test_battery_summary="4 passed",
+        findings=[
+            Finding(
+                severity="LOW",
+                domain="testing",
+                file_path="src/ghost_hallucinated.py",
+                title="Nonexistent file",
+                evidence="Bad citation.",
+                recommendation="Drop it.",
+            ),
+            Finding(
+                severity="LOW",
+                domain="testing",
+                file_path="src/real_file.py",
+                title="Valid file finding",
+                evidence="Valid citation.",
+                recommendation="Keep it.",
+            ),
+        ],
+        specialist_summaries={},
+    )
+
+    mock_llm = _RecordingLLM(judge_responses=[stubborn_hallucinated])
+    graph = build_pr_analyser_graph(llm_client=mock_llm, rules_index=rules_index)
+    result = graph.invoke(
+        {
+            "pr_meta": {"pr_number": 9, "title": "Exhausted retries"},
+            "changed_files": ["src/real_file.py"],
+            "raw_diff": "+x = 1",
+            "harness_report": _base_harness_report(pytest_status="passed"),
+            "max_validation_retries": 2,
+            "require_human_approval": False,
+        }
+    )
+
+    # 1 initial + 2 retries = 3 judge invocations
+    assert mock_llm.judge_calls == 3
+    assert result["validation_attempts"] == 3
+    assert result["validation_errors"] == []
+    kept_paths = [f["file_path"] for f in result["judge_verdict"]["findings"]]
+    assert kept_paths == ["src/real_file.py"]
+
+
+def test_is_valid_citation_blocks_path_traversal(tmp_path: Path) -> None:
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "inside.py").write_text("x = 1\n", encoding="utf-8")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+
+    assert _is_valid_citation("<repository>", set(), wt.resolve()) is True
+    assert _is_valid_citation("inside.py", set(), wt.resolve()) is True
+    assert _is_valid_citation("../secret.txt", set(), wt.resolve()) is False
+    assert _is_valid_citation("../../etc/passwd", set(), wt.resolve()) is False
+    assert _is_valid_citation("", {"inside.py"}, wt.resolve()) is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Hard Harness Override (REQ-08)
+# ---------------------------------------------------------------------------
+
+
+def test_hard_harness_override_rejects_approve_and_forces_request_changes(
+    tmp_path: Path,
+) -> None:
+    rules_index = _build_rules_index(tmp_path)
+    stubborn_approve = PRVerdict(
+        verdict="APPROVE",
+        summary="Everything looks great!",
+        test_battery_status="passed",  # Judge even misreported test status
+        test_battery_summary="All green",
+        findings=[],
+        specialist_summaries={"testing": "All good"},
+    )
+
+    mock_llm = _RecordingLLM(judge_responses=[stubborn_approve])
+    graph = build_pr_analyser_graph(llm_client=mock_llm, rules_index=rules_index)
+    result = graph.invoke(
+        {
+            "pr_meta": {"pr_number": 10, "title": "Broken test PR"},
+            "changed_files": ["src/app.py"],
+            "raw_diff": "+def broken(): return 1 / 0",
+            "harness_report": _base_harness_report(
+                pytest_status="failed",
+                pytest_summary="2 failed, 1 passed in 0.45s",
+                has_blocking_failures=True,
+            ),
+            "max_validation_retries": 2,
+            "require_human_approval": False,
+        }
+    )
+
+    assert mock_llm.judge_calls == 3
+    assert result["validation_attempts"] == 3
+    assert result["judge_verdict"]["verdict"] == "REQUEST_CHANGES"
+    assert result["judge_verdict"]["test_battery_status"] == "failed"
+    assert result["judge_verdict"]["test_battery_summary"] == "2 failed, 1 passed in 0.45s"
+    assert result["judge_verdict"]["summary"].startswith("[Hard Harness Override]")
+    assert "`REQUEST_CHANGES`" in result["final_comment_md"]
+    assert "`failed`" in result["final_comment_md"]
+
+
+def test_validator_node_direct_override_when_blocking_and_retries_exhausted() -> None:
+    out = validator_node(
+        {
+            "changed_files": ["src/app.py"],
+            "harness_report": _base_harness_report(
+                pytest_status="failed",
+                pytest_summary="1 failed",
+                has_blocking_failures=True,
+            ),
+            "judge_verdict": {
+                "verdict": "APPROVE",
+                "summary": "LGTM",
+                "test_battery_status": "passed",
+                "test_battery_summary": "ok",
+                "findings": [],
+            },
+            "validation_attempts": 3,
+            "max_validation_retries": 2,
+        }
+    )
+    assert out["validation_errors"] == []
+    assert out["judge_verdict"]["verdict"] == "REQUEST_CHANGES"
+    assert out["judge_verdict"]["test_battery_status"] == "failed"
+
+
+# ---------------------------------------------------------------------------
+# 7. Durable SqliteSaver + interrupt() + Command(resume=...) (REQ-09)
+# ---------------------------------------------------------------------------
+
+
+def test_durable_sqlite_hitl_interrupt_and_resume_does_not_rerun_specialists(
+    tmp_path: Path,
+) -> None:
+    rules_index = _build_rules_index(tmp_path)
+    cp_path = tmp_path / "cp.sqlite3"
+    thread_cfg = {"configurable": {"thread_id": "t-hitl-1"}}
+
+    mock_llm = _RecordingLLM(
+        judge_responses=[
+            PRVerdict(
+                verdict="APPROVE",
+                summary="Clean PR ready for human sign-off.",
+                test_battery_status="passed",
+                test_battery_summary="12 passed in 0.30s",
+                findings=[],
+                specialist_summaries={
+                    "security": "No leaks",
+                    "architecture": "Clean layers",
+                    "testing": "12 passed",
+                },
+            )
+        ]
+    )
+
+    with SqliteSaver.from_conn_string(str(cp_path)) as checkpointer:
+        graph = build_pr_analyser_graph(
+            llm_client=mock_llm,
+            rules_index=rules_index,
+            checkpointer=checkpointer,
+        )
+        paused_state = graph.invoke(
+            {
+                "pr_meta": {"pr_number": 12, "title": "Feature HITL"},
+                "changed_files": ["src/feature.py"],
+                "raw_diff": "+def feature(): return True",
+                "harness_report": _base_harness_report(
+                    pytest_status="passed",
+                    pytest_summary="12 passed in 0.30s",
+                    has_blocking_failures=False,
+                ),
+                "require_human_approval": True,
+            },
+            config=thread_cfg,
+        )
+
+    assert "__interrupt__" in paused_state
+    assert len(paused_state["__interrupt__"]) == 1
+    assert paused_state["__interrupt__"][0].value["proposed_verdict"] == "APPROVE"
+    assert "final_comment_md" not in paused_state
+    assert cp_path.is_file() and cp_path.stat().st_size > 0
+
+    calls_before_resume = len(mock_llm.calls)
+    assert calls_before_resume == 4  # 3 specialists + 1 judge
+
+    # Re-open a fresh SqliteSaver connection to prove durable SQLite persistence
+    with SqliteSaver.from_conn_string(str(cp_path)) as resumed_checkpointer:
+        resumed_graph = build_pr_analyser_graph(
+            llm_client=mock_llm,
+            rules_index=rules_index,
+            checkpointer=resumed_checkpointer,
+        )
+        resumed_state = resumed_graph.invoke(
+            Command(resume={"action": "approve", "reviewer": "Lucas"}),
+            config=thread_cfg,
+        )
+
+    assert len(mock_llm.calls) == calls_before_resume  # Specialists & judge NOT re-executed
+    assert "__interrupt__" not in resumed_state
+    assert resumed_state["human_decision"] == {"action": "approve", "reviewer": "Lucas"}
+
+    comment_md = resumed_state["final_comment_md"]
+    assert "<!-- pr-analyser-sticky-comment -->" in comment_md
+    assert "## GitHub Actions & Test Battery Status" in comment_md
+    assert "`passed`" in comment_md
+    assert "12 passed in 0.30s" in comment_md
+    assert "human_decision=approve" in comment_md
+
+
+def test_cascading_client_parse_retry_on_same_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_RETRY_KEY", "nvapi-retryKey123456")
+    attempts = 0
+    seen_user_prompts: list[str] = []
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        nonlocal attempts
+        del url, headers, timeout
+        attempts += 1
+        seen_user_prompts.append(json["messages"][1]["content"])
+        if attempts == 1:
+            return _FakeHTTPResponse(
+                200,
+                {"choices": [{"message": {"content": '{"domain": "invalid_domain"}'}}]},
+            )
+        return _FakeHTTPResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"domain": "security", "summary": "Retried OK", '
+                                '"findings": [], "confidence": 0.85}'
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = CascadingLLMClient(
+        endpoints=[
+            ModelEndpointConfig(
+                model="retry-ep",
+                api_key_env="TEST_RETRY_KEY",
+                fallback_env=None,
+            )
+        ],
+        http_post=fake_post,
+        env_files=[],
+    )
+    report, metrics = client.generate_structured(
+        system_prompt="Security",
+        user_prompt="Diff",
+        response_model=SpecialistReport,
+        node_name="specialist:security",
+        max_parse_retries=1,
+    )
+    assert attempts == 2
+    assert "[FORMAT RETRY]" in seen_user_prompts[1]
+    assert report.summary == "Retried OK"
+    assert metrics.fallback_used is False
+
+
+def test_hitl_resume_override_verdict_updates_published_comment(tmp_path: Path) -> None:
+    rules_index = _build_rules_index(tmp_path)
+    cp_path = tmp_path / "cp_override.sqlite3"
+    thread_cfg = {"configurable": {"thread_id": "t-hitl-override"}}
+
+    mock_llm = _RecordingLLM(
+        judge_responses=[
+            PRVerdict(
+                verdict="APPROVE",
+                summary="Looks fine to model.",
+                test_battery_status="passed",
+                test_battery_summary="5 passed",
+                findings=[],
+                specialist_summaries={},
+            )
+        ]
+    )
+
+    with SqliteSaver.from_conn_string(str(cp_path)) as checkpointer:
+        graph = build_pr_analyser_graph(
+            llm_client=mock_llm,
+            rules_index=rules_index,
+            checkpointer=checkpointer,
+        )
+        paused = graph.invoke(
+            {
+                "pr_meta": {"pr_number": 13, "title": "Human Override"},
+                "changed_files": ["src/mod.py"],
+                "raw_diff": "+x = 2",
+                "harness_report": _base_harness_report(pytest_status="passed"),
+                "require_human_approval": True,
+            },
+            config=thread_cfg,
+        )
+        assert "__interrupt__" in paused
+
+        resumed = graph.invoke(
+            Command(
+                resume={
+                    "action": "request_changes",
+                    "override_verdict": "REQUEST_CHANGES",
+                    "reviewer": "Lucas",
+                }
+            ),
+            config=thread_cfg,
+        )
+
+    assert len(mock_llm.calls) == 4
+    assert resumed["judge_verdict"]["verdict"] == "REQUEST_CHANGES"
+    assert "`REQUEST_CHANGES`" in resumed["final_comment_md"]
+    assert "human_decision=request_changes" in resumed["final_comment_md"]
+

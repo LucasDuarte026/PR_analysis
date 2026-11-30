@@ -1,0 +1,29 @@
+# Virtualenv & Python caches
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Runtime SQLite checkpoints, RAG indexes & generated reports
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+reports/*.sqlite*
+reports/rag_index.sqlite3
+
+# Logs, local study notes, AI control & OS artifacts
+.agents/
+aulas/
+*.log
+.DS_Store

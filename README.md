@@ -69,8 +69,8 @@ flowchart TD
    - **Layer 1 (`RulesVectorIndex`):** SQLite-persisted L2-normalized TF-IDF (`1-2` ngrams) cosine retrieval over `knowledge_base/*.md`, filtered by specialist domain (zero `pickle`).
    - **Layer 2 (`SnapshotCodeSearch`):** Path-confined lexical regex + Python AST inspector operating strictly inside `/tmp/` detached `git worktree` snapshots (zero temporal leakage).
    - **Smart Diff Budgeting:** Preserves 100% file `--numstat`/`--name-status` metadata while filtering bulk vendor/compiled paths (e.g., `.agents_export/`, `html_compiled/`) and prioritizing `src/`, `scripts/`, `Dockerfile*`, and `tests/` inside a `24,000`-char diff budget.
-4. **Maestro-Style Cascading LLM Client & Durable HITL (`src/pr_analyser/llm/`, `SqliteSaver`):**
-   - Cascades across external NVIDIA NIM endpoints (`nemotron-3.5-super-vl-120b` -> `mistral-large-4-1t` -> `nemotron-3.5-lightning-30b` -> `glm-5.3-flash`) plus `OPENAI_API_KEY` override, stripping `<think>` blocks and retrying Pydantic schema parsing.
+4. **Local LiteLLM Gateway & Durable HITL (`src/pr_analyser/llm/`, `SqliteSaver`):**
+   - Routes LLM requests through the local Maestro LiteLLM Gateway (`http://127.0.0.1:4000/v1`, virtual key via `PR_ANALYSER_LITELLM_API_KEY`) with automatic server-side cascade (`maestro-primary` -> `maestro-fallback-1..3`), optional client-side alias fallback (`PR_ANALYSER_LITELLM_FALLBACK_MODELS`), CI `OPENAI_API_KEY` override, `<think>` block stripping, and Pydantic schema retries (strict non-bypass policy: never falls back to direct NVIDIA NIM keys).
    - Persists checkpoints per `thread_id` in `SqliteSaver` (drop-in compatible with `PostgresSaver`) and supports `interrupt()` / `Command(resume=...)` Human-in-the-Loop review gates.
 
 ---

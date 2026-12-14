@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-13 (LiteLLM Gateway Core Migration & Phase 1 Local Webhook Centralizer)
+
+### Changed (Core LLM & Baseline Hardening)
+- **LiteLLM Gateway Primary Routing ([`src/pr_analyser/llm/client.py`](../src/pr_analyser/llm/client.py)):**
+  - Migrated `CascadingLLMClient` from direct NVIDIA Integrate endpoints to the local LiteLLM Gateway (`http://127.0.0.1:4000/v1`, alias `maestro-primary`, virtual key `PR_ANALYSER_LITELLM_API_KEY`) with strict non-bypass failure policy, connection-error short-circuiting, and CI OpenAI-compatible override support.
+- **Deterministic Harness Env Hardening ([`src/pr_analyser/harness/runner.py`](../src/pr_analyser/harness/runner.py)):**
+  - Replaced raw `os.environ` inheritance with an allowlisted subprocess environment (`_sanitized_subprocess_env`) so host secrets never leak into target `pytest` runs, and added `scan_changed_files_only` for multi-repo Semgrep/TruffleHog scans.
+- **GitHub Sticky Comment Pagination ([`src/pr_analyser/publishers/github_poster.py`](../src/pr_analyser/publishers/github_poster.py)):**
+  - Added multi-page comment lookup (`page=1..20`) to prevent duplicate sticky comments on PRs with >100 comments.
+
+### Added (Phase 1 — Local Multi-Repo Webhook Centralizer)
+- **GitHub App RS256 Authentication ([`src/pr_analyser/github_app/auth.py`](../src/pr_analyser/github_app/auth.py)):**
+  - Implemented `GitHubAppAuth` with RS256 JWT signing and thread-safe cached installation access tokens.
+- **Multi-Repository Bare Git Cache ([`src/pr_analyser/git_loader/repo_cache.py`](../src/pr_analyser/git_loader/repo_cache.py)):**
+  - Implemented `RepoCache` with per-repo locks, transient `http.extraheader` auth (never persisted to `.git/config`), PR ref fetching, `merge-base` diff alignment, and `/tmp/` worktree isolation.
+- **Isolated Docker Test Sandbox ([`Dockerfile.sandbox`](../Dockerfile.sandbox), [`src/pr_analyser/harness/docker_sandbox.py`](../src/pr_analyser/harness/docker_sandbox.py)):**
+  - Added ephemeral `--network=none --read-only --memory=1g --cpus=1 --pids-limit=128 --user 65534:65534` Docker pytest runner for untrusted PR code.
+- **FastAPI Webhook Server, SQLite Queue & CLI ([`src/pr_analyser/server/`](../src/pr_analyser/server/README.md), [`src/pr_analyser/cli.py`](../src/pr_analyser/cli.py)):**
+  - Added `POST /webhooks/github` (`X-Hub-Signature-256` HMAC-SHA256 verification, `202 Accepted`), `GET /health`, SQLite `WAL` job queue with delivery deduplication and `superseded` push debounce, background worker, CLI `serve` / `queue-status`, and `Makefile` targets (`serve`, `tunnel` with 1h `ngrok` timeout, `build-sandbox`, `queue-status`).
+
 ## [1.0.0] - 2026-11-30 (Dual-Mode LangGraph PR Reviewer, Deterministic Verification Harness, 2-Layer Hybrid RAG & 16-PR Empirical Time-Travel Validation - STABLE)
 
 ### Release Status: **STABLE**

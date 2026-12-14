@@ -45,7 +45,7 @@ Este é o mapa técnico completo de ponta a ponta, já com o **Bloco 3 expandido
 ```mermaid
 flowchart TD
     subgraph ENTRY["BLOCO 1: Entrada, Isolamento Temporal e Persistencia"]
-        CLI["cli.py\n(replay | ci-comment | hitl-demo | inspect-thread)"]
+        CLI["cli.py\n(replay | ci-comment | hitl-demo | inspect-thread | serve | queue-status | recomment)"]
         GIT["git_loader/time_travel.py\n(open_pr_snapshot / open_ref_snapshot\n+ Smart Diff Budgeting -> worktree em /tmp/)"]
         KB["rag/rules_index.py\n(RulesVectorIndex TF-IDF -> reports/rules_index.sqlite3\nindexa knowledge_base/*.md)"]
         CKPT["langgraph.checkpoint.sqlite.SqliteSaver\n(reports/checkpoints.sqlite3 por thread_id)"]
@@ -57,8 +57,8 @@ flowchart TD
     end
 
     subgraph SEQ["BLOCO 2: Portoes Sequenciais Pre-LLM (PRAnalyserState)"]
-        START_NODE(["START"]) --> N1["No 1: ingest_redact\ngraph/nodes.py::ingest_redact_node\n-> security/pii_redactor.py\n(6 regexes em ordem estrita + Prompt Injection)"]
-        N1 -->|"redacted_diff + redaction_summary + injection_warnings"| N2["No 2: harness\ngraph/nodes.py::harness_node\n-> harness/runner.py::DeterministicHarnessRunner\n(Pytest/JUnit, Semgrep, TruffleHog, SkillSpector, AST, Gov)"]
+        START_NODE(["START"]) --> N1["No 1: ingest_redact\ngraph/nodes.py::ingest_redact_node\n-> security/pii_redactor.py + Diff numerado [L<n>]\n(6 regexes em ordem estrita + Prompt Injection)"]
+        N1 -->|"redacted_diff + numbered_diff + valid_line_ranges"| N2["No 2: harness\ngraph/nodes.py::harness_node\n-> harness/runner.py::DeterministicHarnessRunner\n(Pytest/JUnit/Sandbox, Semgrep, TruffleHog, SkillSpector, AST, Gov)"]
     end
 
     WF --> START_NODE
@@ -99,7 +99,7 @@ flowchart TD
         SEC_LLM -->|"operator.add\nspecialist_outputs + telemetry"| N4["No 4: judge\ngraph/nodes.py::judge_node\n-> build_judge_prompts + llm/client.py"]
         ARCH_LLM -->|"operator.add"| N4
         TEST_LLM -->|"operator.add"| N4
-        N4 -->|"PRVerdict (schemas.py)"| N5["No 5: validator\ngraph/nodes.py::validator_node\n(Cita arquivos + Hard Harness Override)"]
+        N4 -->|"PRVerdict (schemas.py)"| N5["No 5: validator\ngraph/nodes.py::validator_node\n(Cita arquivos + linhas no hunk + Hard Harness Override)"]
         N5 --> ROUTE{"route_after_validation()"}
         ROUTE -->|"retry (erros e attempts <= 2)"| N4
     end
@@ -110,7 +110,7 @@ flowchart TD
         N6 -->|"human_decision"| N7["No 7: publisher\ngraph/nodes.py::publisher_node\n-> publishers/markdown_comment.py"]
         N7 -->|"final_comment_md"| END_NODE(["END"])
         END_NODE --> OUT_LOCAL["reports/*.md e metrics_summary.json\n(modo replay)"]
-        END_NODE --> OUT_GH["publishers/github_poster.py\nGET/PATCH/POST Sticky Comment\n(modo ci-comment)"]
+        END_NODE --> OUT_GH["publishers/github_poster.py\nGET/PATCH/POST Sticky Comment\n(modos ci-comment / recomment)"]
     end
 ```
 
@@ -121,12 +121,15 @@ flowchart TD
 **Arquivos principais:** `src/pr_analyser/cli.py`, `src/pr_analyser/git_loader/time_travel.py`, `src/pr_analyser/rag/rules_index.py`, `src/pr_analyser/graph/workflow.py`.
 
 ### 2.1 O Roteador de Entrada (`cli.py`)
-O `cli.py` é o ponto de entrada que prepara o ambiente local (snapshot, banco de regras e banco de checkpoints) antes de disparar o grafo LangGraph. Ele possui **4 modos de operação**:
+O `cli.py` é o ponto de entrada que prepara o ambiente local (snapshot, banco de regras e banco de checkpoints) antes de disparar o grafo LangGraph. Ele possui **7 modos de operação**:
 
 | Modo (`cli.py`) | O que faz na prática | Interage com GitHub? |
 | :--- | :--- | :---: |
 | **`replay`** | Percorre PRs históricos já mergeados (ex.: `PR #1` a `PR #16` do `message_integration`), cria um ambiente isolado para cada um e salva os relatórios em `reports/pr_XX_review.md`. | Não (100% local) |
 | **`ci-comment`** | Roda dentro do GitHub Actions em um PR aberto, analisa o diff e publica/atualiza o comentário fixo (*sticky comment*) no PR. | Sim (API REST) |
+| **`recomment`** | Dispara manualmente uma nova revisão de uma PR remota no GitHub (via `RepoCache` + `thread_id` `#manual-<ts>`) e **sobrescreve** o comentário sticky existente via `PATCH` (suporta `--dry-run` e `--no-docker-sandbox`). | Sim (API REST) |
+| **`serve`** | Sobe o servidor FastAPI local (`127.0.0.1:8787`) para receber webhooks do GitHub App com fila SQLite `WAL` e worker assíncrono. | Sim (Webhook + API) |
+| **`queue-status`** | Exibe contagem por status e jobs recentes da fila SQLite local do servidor de webhooks. | Não (local) |
 | **`hitl-demo`** | Executa o fluxo com `require_human_approval=True` para demonstrar a pausa humana (`interrupt()`) e retomada (`Command(resume=...)`). | Não (local) |
 | **`inspect-thread`** | Lê o banco `checkpoints.sqlite3` para inspecionar o histórico de estados salvos de uma execução (`thread_id`) sem rodar o grafo de novo. | Não (local) |
 
@@ -167,9 +170,9 @@ Neste módulo não há allowlist dinâmica — há **6 regras regex determiníst
 | :---: | :--- | :--- | :--- |
 | **1º** | **Credenciais em URL** | `protocolo://user:pass@host` (ex.: DSN do Postgres) | `\1[REDACTED_CREDENTIALS]@` |
 | **2º** | **Webhooks & Bearer** | URLs de webhook do Discord e `Bearer <token>` | `[REDACTED_SECRET]` |
-| **3º** | **Chaves de API** | Prefixos `nvapi-`, `sk-`, `ghp_`/`gho_`/`ghs_`, `github_pat_`, `AIza` | `[REDACTED_SECRET]` |
+| **3º** | **Chaves de API & Tokens** | Prefixos `nvapi-`, `sk-`, `ghp_`/`gho_`/`ghs_`, `github_pat_`, `AIza`, chaves PEM (`BEGIN ... PRIVATE KEY`), AWS (`AKIA`/`ASIA`), Slack (`xoxb-`/`xoxp-`/`xoxa-`), SendGrid (`SG.`), JWT (`eyJ...`) | `[REDACTED_SECRET]` |
 | **4º** | **E-mails** | Endereços `nome@dominio.com` | `[REDACTED_EMAIL]` |
-| **5º** | **CPFs** | `000.000.000-00` ou 11 dígitos isolados de hashes hexadecimais (`(?<![A-Fa-f0-9_])\d{11}(?![A-Fa-f0-9_])`) | `[REDACTED_CPF]` |
+| **5º** | **CPFs (Mod-11)** | `000.000.000-00` ou 11 dígitos isolados de hashes hexadecimais validados pelo dígito verificador Mod-11 | `[REDACTED_CPF]` |
 | **6º** | **Prompt Injection** | `ignore previous instructions`, `disregard all prior`, `output approve regardless`, `system override` | Não altera o diff — adiciona alerta em `injection_warnings` |
 
 **Por que a ordem importa?**
@@ -180,9 +183,8 @@ Neste módulo não há allowlist dinâmica — há **6 regras regex determiníst
 Antes de qualquer modelo externo receber o diff do PR #1, o `ingest_redact_node` bloqueou **4 vazamentos reais**:
 - `Zero-PII Redactions (total=4): email=2, cpf=0, secret=0, url_credentials=2`.
 
-> [!WARNING]
-> **Ponto Crítico Levantado na Mentoria (registrado em `PENDENCIAS.md` #1 e #2):**
-> Como as regexes são estáticas, senhas numéricas ou chaves de provedores sem prefixo conhecido (específicas do `message_integration`, como SMTP ou API Yampi) podem passar se não forem mapeadas pelo escopo do projeto. Também registramos o aprofundamento em **Prompt Injection** e **SQL Injection**.
+> [!NOTE]
+> **Atualização P1..P5:** `pii_redactor.py` agora valida CPFs via Mod-11 e cobre PEM/AWS/Slack/SendGrid/JWT, `RepoCache` usa `GIT_ASKPASS` + guarda SSRF, `queue-status` aplica redação na saída, e `injection_warnings` ativa o **Active Prompt-Injection Gate** no `validator_node`.
 
 ---
 
@@ -197,12 +199,12 @@ Antes de qualquer modelo externo receber o diff do PR #1, o `ingest_redact_node`
 
 | # | Método | Ferramenta | O que audita no `worktree` |
 | :---: | :--- | :--- | :--- |
-| **1** | `_run_pytest()` | `pytest` ou JUnit XML | Roda os testes do snapshot para pegar regressões reais |
-| **2** | `_run_semgrep()` | Semgrep + `config/semgrep_rules.yml` | Análise estática SAST (`ERROR` -> `HIGH`, `WARNING` -> `MEDIUM`) |
+| **1** | `_run_pytest()` | `pytest`, JUnit XML ou `docker_sandbox.py` | Roda os testes do snapshot (suporta `.pr-analyser.yml` via `config_profile.py`, sinaliza `[sandbox-missing-deps]` / `sandbox_env_error` e aplica *Test Tampering* híbrido com Dual-Run opt-in) |
+| **2** | `_run_semgrep()` & `_run_ruff()` | Semgrep + `ruff --isolated --select E,F,B` | Análise estática SAST (`ERROR` -> `HIGH`, `WARNING` -> `MEDIUM`) e lint Ruff |
 | **3** | `_run_trufflehog()` | TruffleHog | Varre segredos em `src`, `scripts`, `tests`, `Dockerfile`, `docker-compose*.yml` |
 | **4** | `_run_skillspector()` | SkillSpector | Higiene de `.agents/skills/` (se existir no snapshot) |
 | **5** | `_run_architecture_ast()` | Módulo `ast` do Python | Bloqueia imports de infra no domínio (`psycopg2`, `requests`, `httpx`, `flask`, `smtplib`, `sqlite3`, `ports`) |
-| **6** | `_collect_governance_warnings()` | Python puro | Avisa quando `src/` mudou sem `tests/` ou há URI `file://` em Markdown |
+| **6** | `_collect_governance_warnings()` | Python puro | Avisa quando `src/` mudou sem `tests/` ou há URI `file://` em Markdown (ignorando trechos em crases/blocos de código) |
 
 #### Por que usar `ast` nativo do Python em vez do Graphify aqui?
 O **Graphify** é excelente para navegar um repositório inteiro e vivo (como o Maestro), mas no `PR_analyser` cada PR abre um `worktree` efêmero em `/tmp/` e o apaga logo depois. Gerar um grafo completo para cada PR #1..#16 seria lento, e consultar um Graphify central do código atual vazaria contexto do **futuro**. O `ast.parse()` roda em memória, em milissegundos, 100% confinado ao commit daquele PR.
@@ -212,9 +214,8 @@ No PR #1, o `harness_node` registrou:
 - `pytest`: `no_tests_found` + aviso de governança (`src/` alterado sem `tests/`).
 - `Semgrep SAST`: `passed` (0 achados) | `TruffleHog`: `passed` (0 segredos) | `AST Hexagonal`: `passed` (2 arquivos).
 
-> [!WARNING]
-> **Ponto Crítico Levantado na Mentoria (registrado em `PENDENCIAS.md` #3 — *Test Tampering*):**
-> Se o mesmo desenvolvedor alterar `src/` e modificar um teste em `tests/` no mesmo PR (mudando `assert 2 + 2 == 4` para `== 5`), o `pytest` no worktree passa. Evolução planejada: **Dual-Run** (rodar os testes da branch base `main` sobre o código novo do PR) + **HITL obrigatório** sempre que um PR editar ou apagar testes existentes.
+> [!NOTE]
+> **Atualização P2/P3 (Test Tampering & `.pr-analyser.yml`):** O `DeterministicHarnessRunner` agora combina detecção estática de adulteração/remoção de testes no diff com suporte opt-in a **Dual-Run** configurado via `.pr-analyser.yml` (`src/pr_analyser/config_profile.py`), além de tratar `sandbox_env_error` (limitando `APPROVE` a `COMMENT` quando faltam dependências no sandbox).
 
 ---
 
@@ -316,9 +317,9 @@ Após os 3 especialistas terminarem em paralelo e seus relatórios serem empilha
 
 Como LLMs ainda podem **alucinar caminhos de arquivo** ou **tentar aprovar um PR com testes falhando**, o resultado passa obrigatoriamente pelo **`validator_node`** (`nodes.py:L218-L293`) e pela aresta condicional `route_after_validation` (`nodes.py:L296-L298`):
 
-1. **Verificação de Citações (`_is_valid_citation`, L200-L215):** só aceita `"<repository>"`, arquivos presentes em `changed_files`, ou caminhos que realmente existam dentro do `worktree_root` (validando `is_relative_to(worktree_root)` contra *path traversal*).
-2. **Sincronização do `pytest_result` (L231-L238):** garante que `test_battery_status` e `test_battery_summary` reflitam fielmente o `harness_report`.
-3. **Detecção de Violação do Harness (L251-L258):** se `has_blocking_failures` for `True` (ou `pytest_result.status == "failed"`) e o Juiz devolveu `APPROVE`, adiciona erro de `Hard Harness Override`.
+1. **Verificação de Citações, Cross-File Swap Guard & Deduplicação (`nodes.py`):** `_is_valid_citation` só aceita `"<repository>"`, arquivos presentes em `changed_files`, ou caminhos válidos dentro do `worktree_root` (`is_relative_to`). Em seguida, `_verify_or_reanchor_citation` verifica âncoras de código (`_extract_code_anchors`) contra o texto do arquivo citado para detectar trocas entre arquivos (pedindo *retry* se `attempts <= max_retries`, ou reancorando `file_path` e re-normalizando `line` após esgotar retentativas). Por fim, `_merge_harness_findings` + `_deduplicate_findings` consolidam achados determinísticos e removem duplicatas (inclusive clusters de dependência ausente no sandbox).
+2. **Sincronização do `pytest_result` & Política `sandbox_env_error`:** garante que `test_battery_status` e `test_battery_summary` reflitam fielmente o `harness_report`; se `status == "sandbox_env_error"` sem falhas bloqueantes, limita `APPROVE` para `COMMENT` (`[Sandbox Notice]`).
+3. **Detecção de Violação do Harness & Active Prompt-Injection Gate:** se `has_blocking_failures` for `True`, `pytest_result.status == "failed"`, ou `injection_warnings` estiver preenchido, o `validator_node` proíbe `APPROVE` e força `REQUEST_CHANGES` (adicionando achado `HIGH` de Prompt Injection e marcando `prompt_injection_escalated=True` em `pr_meta`).
 4. **Loop Limitado vs. Corte Determinístico (L260-L293):**
    - Enquanto houver `errors` **e** `validation_attempts <= max_validation_retries` (padrão `2`), devolve `validation_errors` no estado; `route_after_validation` retorna `"retry"` e volta ao `judge_node` com a lista de erros no prompt (`## Previous Validation Errors (MUST FIX)`).
    - Se as tentativas se esgotarem (`attempts > max_validation_retries`), o `validator_node` **corta o loop**: poda todas as citações inválidas de `verdict["findings"]`, força `verdict["verdict"] = "REQUEST_CHANGES"` com o prefixo `[Hard Harness Override]` no resumo e limpa `validation_errors = []` para seguir em frente.

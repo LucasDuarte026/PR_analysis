@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 
 class PRAnalyserState(TypedDict, total=False):
@@ -13,10 +13,14 @@ class PRAnalyserState(TypedDict, total=False):
     pr_meta: dict[str, Any]
     worktree_path: str
     changed_files: list[str]
+    file_stats: list[dict[str, Any]]
+    rag_scope: str
     raw_diff: str
 
     # ingest_redact_node phase
     redacted_diff: str
+    numbered_diff: str
+    valid_line_ranges: dict[str, list[tuple[int, int]]]
     redaction_summary: dict[str, int]
     injection_warnings: list[str]
 
@@ -49,6 +53,9 @@ class SpecialistTaskState(TypedDict):
     pr_meta: dict[str, Any]
     worktree_path: str
     changed_files: list[str]
+    file_stats: NotRequired[list[dict[str, Any]]]
+    rag_scope: NotRequired[str]
     redacted_diff: str
+    numbered_diff: NotRequired[str]
     injection_warnings: list[str]
     harness_report: dict[str, Any]

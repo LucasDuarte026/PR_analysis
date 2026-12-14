@@ -437,3 +437,103 @@ def test_webhook_server_hmac_validation_and_async_processing(tmp_path: Path) -> 
         recent = app.state.job_queue.list_recent(limit=5)
         assert recent[0].status == "done"
         assert recent[0].verdict == "APPROVE"
+
+
+def test_github_app_auth_get_repo_installation_id() -> None:
+    from types import SimpleNamespace
+
+    from pr_analyser.github_app.auth import GitHubAppAuth
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_http(method: str, url: str, **_kwargs: object) -> SimpleNamespace:
+        calls.append((method, url))
+        return SimpleNamespace(status_code=200, json=lambda: {"id": 4242})
+
+    auth = GitHubAppAuth(
+        app_id="12345",
+        private_key_pem="-----BEGIN RSA PRIVATE KEY-----\nTEST\n-----END RSA PRIVATE KEY-----",
+        http_request=fake_http,
+    )
+    auth.generate_jwt = lambda now=None: "jwt.test.token"  # type: ignore[method-assign]
+
+    inst_id = auth.get_repo_installation_id("LucasDuarte026/PR_analysis")
+    assert inst_id == 4242
+    assert calls == [("GET", "https://api.github.com/repos/LucasDuarte026/PR_analysis/installation")]
+
+
+def test_repo_cache_sync_uses_ephemeral_0700_git_askpass_and_no_argv_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import stat
+
+    cache = RepoCache(tmp_path / "cache")
+    secret_token = "ghs_ephemeralAskpassToken123456"
+    observed_cmds: list[list[str]] = []
+    observed_askpass_paths: list[str] = []
+    observed_modes: list[int] = []
+    observed_env_tokens: list[str] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> _FakeSubprocessResult:
+        observed_cmds.append(list(cmd))
+        env = kwargs.get("env") or {}
+        askpass = env.get("GIT_ASKPASS")
+        if askpass:
+            observed_askpass_paths.append(askpass)
+            observed_modes.append(stat.S_IMODE(os.stat(askpass).st_mode))
+            observed_env_tokens.append(env.get("PR_ANALYSER_GIT_TOKEN", ""))
+        return _FakeSubprocessResult(returncode=0, stdout="deadbeef1234\n")
+
+    monkeypatch.setattr("pr_analyser.git_loader.repo_cache.subprocess.run", fake_run)
+
+    bare_path, merge_base = cache.sync_pr_refs(
+        repo_full_name="owner/repo",
+        pr_number=10,
+        base_sha="1111aaaa",
+        head_sha="2222bbbb",
+        token=secret_token,
+        remote_url="https://github.com/owner/repo.git",
+    )
+    assert bare_path == cache.bare_repo_path("owner/repo")
+    assert merge_base == "deadbeef1234"
+    assert observed_cmds
+    for cmd in observed_cmds:
+        joined = " ".join(cmd)
+        assert secret_token not in joined
+        assert "extraheader" not in joined.lower()
+    assert observed_askpass_paths
+    assert all(mode == 0o700 for mode in observed_modes)
+    assert all(tok == secret_token for tok in observed_env_tokens)
+    for path_str in observed_askpass_paths:
+        assert not Path(path_str).exists()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "http://127.0.0.1/a/b",
+        "ssh://github.com/a/b",
+        "https://user:pass@github.com/a/b",
+        "https://evil.com/a/b",
+        "git@github.com:a/b.git",
+        "https://github.com/a/../b",
+        "-upload-pack=evil",
+    ],
+)
+def test_repo_cache_sync_rejects_ssrf_remote_urls(
+    tmp_path: Path,
+    bad_url: str,
+) -> None:
+    cache = RepoCache(tmp_path / "cache")
+    with pytest.raises(ValueError):
+        cache.sync_pr_refs(
+            repo_full_name="owner/repo",
+            pr_number=1,
+            base_sha="1111aaaa",
+            head_sha="2222bbbb",
+            remote_url=bad_url,
+        )
+

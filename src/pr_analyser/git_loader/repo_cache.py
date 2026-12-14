@@ -1,12 +1,13 @@
-"""Multi-repository bare Git cache with transient auth headers and PR worktree mounting."""
+"""Multi-repository bare Git cache with ephemeral GIT_ASKPASS auth and PR worktree mounting."""
 
 from __future__ import annotations
 
-import base64
 import os
 import re
 import subprocess
+import tempfile
 import threading
+import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,18 +51,75 @@ def _validate_git_ref(ref: str, label: str) -> str:
     return clean
 
 
-def _auth_git_args(token: str | None, remote_url: str) -> list[str]:
+@contextmanager
+def _git_askpass_env(token: str | None, remote_url: str) -> Iterator[dict[str, str]]:
     clean_token = (token or "").strip()
-    if not clean_token or not remote_url.startswith(("http://", "https://")):
-        return []
-    encoded = base64.b64encode(f"x-access-token:{clean_token}".encode()).decode("ascii")
-    return ["-c", f"http.extraheader=AUTHORIZATION: basic {encoded}"]
+    if not clean_token or not remote_url.startswith("https://"):
+        yield {}
+        return
+
+    fd, script_path = tempfile.mkstemp(
+        prefix="pr_analyser_askpass_",
+        suffix=".sh",
+        dir="/tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                '  *Username*) printf \'%s\\n\' "x-access-token" ;;\n'
+                '  *) printf \'%s\\n\' "$PR_ANALYSER_GIT_TOKEN" ;;\n'
+                "esac\n"
+            )
+        os.chmod(script_path, 0o700)
+        yield {
+            "GIT_ASKPASS": script_path,
+            "PR_ANALYSER_GIT_TOKEN": clean_token,
+        }
+    finally:
+        try:
+            os.unlink(script_path)
+        except OSError:
+            pass
+
+
+def _validate_remote_url(
+    url: str,
+    allowed_hosts: frozenset[str] = frozenset({"github.com"}),
+) -> str:
+    clean = (url or "").strip()
+    if not clean or clean.startswith("-"):
+        raise ValueError(f"Invalid Git remote URL: '{clean}'.")
+
+    if (
+        "://" not in clean
+        and not clean.startswith("git@")
+        and not clean.lower().startswith(("file:", "http:", "https:", "ssh:", "git:", "ftp:"))
+    ):
+        if Path(clean).expanduser().resolve().is_dir():
+            return clean
+        raise ValueError(f"Local Git remote path does not exist: '{clean}'.")
+
+    parsed = urllib.parse.urlsplit(clean)
+    allowed = {h.lower() for h in allowed_hosts}
+    if parsed.scheme != "https":
+        raise ValueError(f"Disallowed Git remote scheme '{parsed.scheme}'; expected 'https'.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Git remote URL must not contain embedded credentials.")
+    if (parsed.hostname or "").lower() not in allowed:
+        raise ValueError(f"Disallowed Git remote host '{parsed.hostname}'.")
+    path_invalid = not re.match(r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", parsed.path)
+    if path_invalid or ".." in parsed.path.split("/"):
+        raise ValueError(f"Invalid Git remote path '{parsed.path}'.")
+    return clean
 
 
 def _run_git_safe(
     args: list[str],
     *,
     repo_path: Path | None = None,
+    extra_env: dict[str, str] | None = None,
     timeout: int = 120,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
@@ -75,6 +133,9 @@ def _run_git_safe(
         "HOME": os.environ.get("HOME", "/tmp"),
         "GIT_TERMINAL_PROMPT": "0",
     }
+    if extra_env:
+        env.update(extra_env)
+        env["GIT_TERMINAL_PROMPT"] = "0"
     try:
         proc = subprocess.run(
             cmd,
@@ -145,26 +206,28 @@ class RepoCache:
         if pr_number <= 0:
             raise ValueError(f"pr_number must be positive, got {pr_number}.")
 
-        url = (remote_url or f"https://github.com/{owner}/{name}.git").strip()
-        auth_args = _auth_git_args(token, url)
+        raw_url = (remote_url or f"https://github.com/{owner}/{name}.git").strip()
+        url = _validate_remote_url(raw_url)
         bare_path = self.bare_repo_path(repo_full_name)
 
-        with self._lock_for(f"{owner}/{name}"):
+        with self._lock_for(f"{owner}/{name}"), _git_askpass_env(token, url) as askpass_env:
             if not (bare_path / "HEAD").is_file():
                 bare_path.parent.mkdir(parents=True, exist_ok=True)
-                _run_git_safe([*auth_args, "clone", "--bare", url, str(bare_path)])
+                _run_git_safe(["clone", "--bare", url, str(bare_path)], extra_env=askpass_env)
 
             # Fetch PR head ref (works on GitHub remotes); fall back to fetching SHAs/branches.
             pr_refspec = f"+refs/pull/{pr_number}/head:refs/pull/{pr_number}/head"
             pr_fetch = _run_git_safe(
-                [*auth_args, "fetch", "--no-tags", "origin", pr_refspec],
+                ["fetch", "--no-tags", "origin", pr_refspec],
                 repo_path=bare_path,
+                extra_env=askpass_env,
                 check=False,
             )
             if pr_fetch.returncode != 0:
                 _run_git_safe(
-                    [*auth_args, "fetch", "--no-tags", "origin", clean_head],
+                    ["fetch", "--no-tags", "origin", clean_head],
                     repo_path=bare_path,
+                    extra_env=askpass_env,
                     check=False,
                 )
 
@@ -172,13 +235,13 @@ class RepoCache:
                 clean_base_ref = _validate_git_ref(base_ref, "base_ref")
                 _run_git_safe(
                     [
-                        *auth_args,
                         "fetch",
                         "--no-tags",
                         "origin",
                         f"+refs/heads/{clean_base_ref}:refs/heads/{clean_base_ref}",
                     ],
                     repo_path=bare_path,
+                    extra_env=askpass_env,
                     check=False,
                 )
 
@@ -191,8 +254,9 @@ class RepoCache:
                 )
                 if has_obj.returncode != 0:
                     _run_git_safe(
-                        [*auth_args, "fetch", "--no-tags", "origin", sha],
+                        ["fetch", "--no-tags", "origin", sha],
                         repo_path=bare_path,
+                        extra_env=askpass_env,
                         check=False,
                     )
 

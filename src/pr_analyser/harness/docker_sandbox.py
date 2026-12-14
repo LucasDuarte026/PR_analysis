@@ -31,9 +31,17 @@ def build_docker_pytest_command(
     *,
     image: str = DEFAULT_SANDBOX_IMAGE,
     docker_bin: str = "docker",
+    test_command: list[str] | None = None,
 ) -> list[str]:
     """Build a hardened, network-isolated, read-only ``docker run`` command for pytest."""
     resolved_wt = Path(worktree_path).resolve()
+    cmd_args = (
+        list(test_command)
+        if test_command
+        else ["python", "-m", "pytest", "-q", "--tb=short"]
+    )
+    if not any("cache_dir=" in arg for arg in cmd_args):
+        cmd_args.extend(["-o", "cache_dir=/tmp/pytest_cache"])
     return [
         docker_bin,
         "run",
@@ -59,13 +67,7 @@ def build_docker_pytest_command(
         "-e",
         "PYTHONPATH=/workspace",
         image,
-        "python",
-        "-m",
-        "pytest",
-        "-q",
-        "--tb=short",
-        "-o",
-        "cache_dir=/tmp/pytest_cache",
+        *cmd_args,
     ]
 
 
@@ -75,6 +77,7 @@ def run_pytest_in_docker_sandbox(
     image: str | None = None,
     timeout_seconds: int = 60,
     runner: Callable[..., Any] | None = None,
+    test_command: list[str] | None = None,
 ) -> DeterministicCheckResult:
     """Execute ``pytest`` inside an isolated ephemeral Docker container (no host secrets)."""
     t0 = time.perf_counter()
@@ -117,6 +120,7 @@ def run_pytest_in_docker_sandbox(
         worktree_path,
         image=resolved_image,
         docker_bin=docker_bin,
+        test_command=test_command,
     )
     exec_fn = runner if runner is not None else subprocess.run
 
@@ -156,15 +160,39 @@ def run_pytest_in_docker_sandbox(
     returncode = int(getattr(proc, "returncode", 1))
 
     if returncode == 0:
-        status: Literal["passed", "failed", "no_tests_found"] = "passed"
+        status: Literal["passed", "failed", "no_tests_found", "sandbox_env_error"] = "passed"
     elif returncode == 5:
         status = "no_tests_found"
     else:
         status = "failed"
 
+    summary = f"[docker-sandbox] {safe_summary}"
+    if returncode not in (0, 5) and raw_output:
+        import_err_line = next(
+            (
+                line.strip()
+                for line in raw_output.splitlines()
+                if "ModuleNotFoundError:" in line or "ImportError:" in line
+            ),
+            "",
+        )
+        if import_err_line:
+            safe_import_err = redact_pii_and_secrets(import_err_line).redacted_text[:200]
+            has_failed_lines = any("FAILED " in line for line in raw_output.splitlines())
+            if not has_failed_lines:
+                status = "sandbox_env_error"
+                summary = (
+                    f"[docker-sandbox][sandbox-missing-deps] {safe_import_err} | "
+                    f"{safe_summary} (tip: configure .pr-analyser.yml sandbox.image)"
+                )[:500]
+            else:
+                summary = (
+                    f"[docker-sandbox][sandbox-missing-deps] {safe_import_err} | {safe_summary}"
+                )[:500]
+
     return DeterministicCheckResult(
         name="pytest",
         status=status,
-        summary=f"[docker-sandbox] {safe_summary}",
+        summary=summary,
         duration_ms=int((time.perf_counter() - t0) * 1000),
     )

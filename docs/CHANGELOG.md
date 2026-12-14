@@ -5,6 +5,33 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-14 (Harness Hardening, Scoped RAG, Line-Accurate Validator & Manual Sticky Re-Comment)
+
+### Added
+- **Per-Repository `.pr-analyser.yml` Profile (`src/pr_analyser/config_profile.py`):**
+  - Added `config_profile.py` supporting custom `test_command`, `sandbox_image`, `rag_project_scope`, and opt-in Dual-Run configuration, plus `sandbox_env_error` policy capping `APPROVE` to `COMMENT` when Docker sandbox dependencies are missing.
+- **Hardened Security & Redaction (`src/pr_analyser/git_loader/repo_cache.py`, `src/pr_analyser/security/pii_redactor.py`, `src/pr_analyser/cli.py`):**
+  - Added `GIT_ASKPASS` transient auth and SSRF URL guards to `RepoCache`.
+  - Expanded `pii_redactor.py` with PEM private keys, AWS (`AKIA`/`ASIA`), Slack (`xoxb-`/`xoxp-`/`xoxa-`), SendGrid (`SG.`), JWT (`eyJ...`), and Mod-11 CPF checksum validation; added output redaction to `queue-status`.
+- **Harness & Validator Hardening (`src/pr_analyser/harness/runner.py`, `src/pr_analyser/graph/nodes.py`):**
+  - Added `ruff --isolated --select E,F,B` execution, hybrid Test Tampering detection (static diff check + opt-in Dual-Run), Active Prompt-Injection Gate (`[Prompt-Injection Gate]`), and deterministic harness finding merge (`_merge_harness_findings`).
+  - Added cross-file citation swap guard (`_extract_code_anchors`, `_verify_or_reanchor_citation`) and deterministic finding deduplication (`_deduplicate_findings`) in `validator_node`.
+- **Scoped RAG & Domain-Prioritized AST (`src/pr_analyser/rag/rules_index.py`, `src/pr_analyser/rag/snapshot_search.py`, `src/pr_analyser/graph/nodes.py`):**
+  - Added project-scope filtering (`global` vs `message_integration`) with SQLite auto-migration, `min_score` thresholding, and `max_chars` budgeting in `RulesVectorIndex`, plus domain-prioritized AST and `file_stats` inspection.
+- **Manual Sticky PR Re-Review (`src/pr_analyser/cli.py`, `src/pr_analyser/github_app/auth.py`):**
+  - Added `recomment` CLI subcommand (`--repo`, `--pr`, `--dry-run`, `--no-docker-sandbox`, `--offline`, `--out-file`) to re-run `PR_analyser` with a fresh `#manual-<timestamp>` `thread_id` and overwrite the existing sticky PR comment (`PATCH`).
+  - Added `GitHubAppAuth.get_repo_installation_id()` (`GET /repos/{owner}/{repo}/installation` via JWT) and removed the unused `requests` import from `auth.py`.
+
+### Changed
+- **LangGraph Line Precision & Harness-Aware Prompts (`src/pr_analyser/graph/`):**
+  - Annotated diffs with `[L<n>]` target line prefixes (`numbered_diff`) and `valid_line_ranges` in `ingest_redact_node`; `validator_node` now normalizes out-of-range finding lines to `None`.
+  - Added dynamic `_build_harness_guidance()` in `prompts.py` so `architecture` does not request `src/domain/` or `SkillSpector` when those checks are `skipped`, and `testing` diagnoses sandbox dependency gaps when `[sandbox-missing-deps]` appears.
+- **Docker Sandbox & Governance Accuracy (`src/pr_analyser/harness/`):**
+  - Updated `run_pytest_in_docker_sandbox()` to surface `ModuleNotFoundError`/`ImportError` lines with `[docker-sandbox][sandbox-missing-deps]`.
+  - Updated `_collect_governance_warnings()` with `_strip_markdown_code()` so `file://` mentions inside inline or fenced Markdown code spans do not trigger false-positive warnings.
+- **Test Suite & Documentation:**
+  - Expanded automated test coverage to **133 passing tests** (`ruff check`, `pytest`, and `make check` green) and synchronized `README.md`, `docs/architecture.md`, `docs/sdd_specs.md`, `docs/testing_guidelines.md`, `docs/GUIA_PIPELINE_PR_ANALYSER.md`, and module `README.md` files.
+
 ## [1.1.0] - 2026-12-13 (LiteLLM Gateway Core Migration & Phase 1 Local Webhook Centralizer)
 
 ### Changed (Core LLM & Baseline Hardening)

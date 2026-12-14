@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -11,12 +12,12 @@ from typing import Any
 
 import httpx
 import jwt
-import requests
 
 from pr_analyser.security.pii_redactor import redact_pii_and_secrets
 
 _DEFAULT_TOKEN_TTL_SECONDS = 3600
 _REFRESH_MARGIN_SECONDS = 300
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def _safe_error_text(raw: Any) -> str:
@@ -82,6 +83,53 @@ class GitHubAppAuth:
         encoded = jwt.encode(payload, self._private_key_pem, algorithm="RS256")
         return encoded if isinstance(encoded, str) else encoded.decode("utf-8")
 
+    def _call_app_api(self, method: str, url: str, *, action: str) -> dict[str, Any]:
+        jwt_token = self.generate_jwt()
+        headers = {
+            "Authorization": f"Bearer {jwt_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        try:
+            response = self._http_request(method, url, headers=headers, timeout=20)
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            raise RuntimeError(
+                f"GitHub App {action} failed: {_safe_error_text(exc)}"
+            ) from None
+
+        status_code = int(getattr(response, "status_code", 200))
+        if status_code >= 400:
+            raw_detail = getattr(response, "text", "")
+            raise RuntimeError(
+                f"GitHub App {action} returned HTTP {status_code}: "
+                f"{_safe_error_text(raw_detail)}"
+            )
+
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"GitHub App {action} returned unexpected payload.")
+        return payload
+
+    def get_repo_installation_id(self, repo_full_name: str) -> int:
+        """Discover the GitHub App installation ID for ``owner/repo``."""
+        clean_repo = (repo_full_name or "").strip()
+        if not _REPO_SLUG_RE.match(clean_repo):
+            raise ValueError(
+                f"Invalid GitHub repository '{clean_repo}'; expected 'owner/name'."
+            )
+        url = f"{self.api_base}/repos/{clean_repo}/installation"
+        payload = self._call_app_api("GET", url, action="installation lookup")
+        raw_id = payload.get("id")
+        try:
+            installation_id = int(raw_id) if raw_id is not None else 0
+        except (TypeError, ValueError):
+            installation_id = 0
+        if installation_id <= 0:
+            raise RuntimeError(
+                f"GitHub App installation lookup for '{clean_repo}' did not return a valid id."
+            )
+        return installation_id
+
     def get_installation_token(
         self,
         installation_id: int,
@@ -101,35 +149,14 @@ class GitHubAppAuth:
                     if now + _REFRESH_MARGIN_SECONDS < expires_at:
                         return token
 
-            jwt_token = self.generate_jwt(now=now)
             url = f"{self.api_base}/app/installations/{installation_id}/access_tokens"
-            headers = {
-                "Authorization": f"Bearer {jwt_token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            }
-            try:
-                response = self._http_request("POST", url, headers=headers, timeout=20)
-            except (httpx.HTTPError, requests.RequestException, TimeoutError, OSError) as exc:
-                raise RuntimeError(
-                    f"GitHub App token request failed: {_safe_error_text(exc)}"
-                ) from None
-
-            status_code = int(getattr(response, "status_code", 200))
-            if status_code >= 400:
-                raw_detail = getattr(response, "text", "")
-                raise RuntimeError(
-                    f"GitHub App token request returned HTTP {status_code}: "
-                    f"{_safe_error_text(raw_detail)}"
-                )
-
-            payload = response.json()
-            token_val = str(payload.get("token") or "").strip() if isinstance(payload, dict) else ""
+            payload = self._call_app_api("POST", url, action="token request")
+            token_val = str(payload.get("token") or "").strip()
             if not token_val:
                 raise RuntimeError("GitHub App token response did not include a token.")
 
             expires_at = _parse_iso_expiry(
-                payload.get("expires_at") if isinstance(payload, dict) else None,
+                payload.get("expires_at"),
                 fallback_ts=now + _DEFAULT_TOKEN_TTL_SECONDS,
             )
             self._token_cache[installation_id] = (token_val, expires_at)

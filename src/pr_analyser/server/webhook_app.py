@@ -20,6 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from pr_analyser.config_profile import load_repo_profile
 from pr_analyser.git_loader.repo_cache import RepoCache
 from pr_analyser.github_app.auth import GitHubAppAuth
 from pr_analyser.graph.state import PRAnalyserState
@@ -40,6 +41,18 @@ logger = logging.getLogger("pr_analyser.webhook")
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PROJECT_ENV_PATH = _PROJECT_ROOT / ".env"
 _SUPPORTED_PR_ACTIONS = frozenset({"opened", "synchronize", "reopened"})
+
+
+def _infer_rag_scope(worktree_path: Path, repo_hint: str) -> str:
+    """Infer RAG scope from ``.pr-analyser.yml`` or repository name hint."""
+    profile, _ = load_repo_profile(worktree_path)
+    has_explicit_profile = any(
+        (worktree_path / name).exists() or (worktree_path / name).is_symlink()
+        for name in (".pr-analyser.yml", ".pr_analyser.yml")
+    )
+    if not has_explicit_profile and "message_integration" in repo_hint.lower():
+        return "message_integration"
+    return profile.rag_scope
 
 
 def _read_setting(name: str, env_path: Path = _PROJECT_ENV_PATH) -> str:
@@ -209,6 +222,8 @@ def process_review_job(
                 "pr_meta": snapshot.pr_ref.model_dump(),
                 "worktree_path": str(snapshot.worktree_path),
                 "changed_files": list(snapshot.changed_files),
+                "file_stats": [s.model_dump() for s in snapshot.file_stats],
+                "rag_scope": _infer_rag_scope(snapshot.worktree_path, job.repo_full_name),
                 "raw_diff": snapshot.diff_patch,
                 "require_human_approval": False,
             }

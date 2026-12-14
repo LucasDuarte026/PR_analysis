@@ -63,7 +63,14 @@ class DeterministicCheckResult(BaseModel):
     """Outcome of a single deterministic verification tool or check."""
 
     name: str
-    status: Literal["passed", "failed", "no_tests_found", "skipped", "error"]
+    status: Literal[
+        "passed",
+        "failed",
+        "no_tests_found",
+        "skipped",
+        "error",
+        "sandbox_env_error",
+    ]
     summary: str
     duration_ms: int = 0
     findings: list[Finding] = Field(default_factory=list)
@@ -73,6 +80,7 @@ class DeterministicHarnessReport(BaseModel):
     """Aggregated deterministic verification report across all harness checks."""
 
     pytest_result: DeterministicCheckResult
+    lint_result: DeterministicCheckResult | None = None
     semgrep_result: DeterministicCheckResult
     secrets_result: DeterministicCheckResult
     skills_result: DeterministicCheckResult
@@ -95,7 +103,13 @@ class PRVerdict(BaseModel):
 
     verdict: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"]
     summary: str
-    test_battery_status: Literal["passed", "failed", "no_tests_found", "unknown"]
+    test_battery_status: Literal[
+        "passed",
+        "failed",
+        "no_tests_found",
+        "sandbox_env_error",
+        "unknown",
+    ]
     test_battery_summary: str
     findings: list[Finding] = Field(default_factory=list)
     specialist_summaries: dict[str, str] = Field(default_factory=dict)

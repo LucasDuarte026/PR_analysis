@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from pr_analyser.config_profile import RepoProfile, load_repo_profile
 from pr_analyser.harness.docker_sandbox import run_pytest_in_docker_sandbox
 from pr_analyser.schemas import (
     DeterministicCheckResult,
@@ -49,6 +54,27 @@ _TRUFFLEHOG_TARGETS: tuple[str, ...] = (
 _SAFE_ENV_KEYS: frozenset[str] = frozenset(
     {"PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "TMPDIR"}
 )
+
+_DEPENDENCY_CONFIG_FILES: frozenset[str] = frozenset(
+    {
+        "Dockerfile.sandbox",
+        "requirements.txt",
+        "pyproject.toml",
+        "uv.lock",
+        ".pr-analyser.yml",
+        ".pr_analyser.yml",
+    }
+)
+
+_TEST_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+test_")
+_ASSERT_RE = re.compile(r"(?:\bassert\b|pytest\.raises)")
+
+
+def _is_test_file(path: str) -> bool:
+    if not (path.startswith("tests/") or "/tests/" in path):
+        return False
+    name = PurePosixPath(path).name
+    return name.startswith("test_") or name.endswith("_test.py")
 
 
 def _sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -159,10 +185,12 @@ class DeterministicHarnessRunner:
         run_trufflehog: bool = True,
         run_semgrep: bool = True,
         run_skillspector: bool = True,
+        run_ruff: bool = True,
         timeout_seconds: int = 45,
         use_docker_sandbox: bool = False,
         sandbox_image: str | None = None,
         scan_changed_files_only: bool = False,
+        base_repo_path: Path | None = None,
     ) -> None:
         self.semgrep_config: Path = (
             semgrep_config
@@ -172,10 +200,12 @@ class DeterministicHarnessRunner:
         self.run_trufflehog = run_trufflehog
         self.run_semgrep = run_semgrep
         self.run_skillspector = run_skillspector
+        self.run_ruff = run_ruff
         self.timeout_seconds = timeout_seconds
         self.use_docker_sandbox = use_docker_sandbox
         self.sandbox_image = sandbox_image
         self.scan_changed_files_only = scan_changed_files_only
+        self.base_repo_path = base_repo_path
 
     def run(
         self,
@@ -184,21 +214,50 @@ class DeterministicHarnessRunner:
         target_python: Path | None = None,
     ) -> DeterministicHarnessReport:
         """Execute all deterministic harness checks against an isolated PR snapshot."""
-        pytest_result = self._run_pytest(snapshot, junit_xml_path, target_python)
+        profile, profile_warnings = load_repo_profile(snapshot.worktree_path)
+        pytest_result = self._run_pytest(
+            snapshot,
+            junit_xml_path,
+            target_python,
+            profile=profile,
+        )
+        lint_result = self._run_ruff_lint(snapshot)
         semgrep_result = self._run_semgrep(snapshot)
         secrets_result = self._run_trufflehog(snapshot)
         skills_result = self._run_skillspector(snapshot)
         architecture_checks = self._run_architecture_ast(snapshot)
         governance_warnings = self._collect_governance_warnings(snapshot)
+        governance_warnings.extend(profile_warnings)
 
-        has_blocking_failures = pytest_result.status == "failed" or any(
+        tampering_findings, tampering_warnings = self._audit_test_tampering(snapshot)
+        governance_warnings.extend(tampering_warnings)
+        pytest_result.findings.extend(tampering_findings)
+
+        if pytest_result.status == "passed":
+            dual_run_finding = self._run_dual_run_base_tests(
+                snapshot,
+                profile,
+                target_python,
+            )
+            if dual_run_finding is not None:
+                pytest_result.findings.append(dual_run_finding)
+
+        pytest_blocks = (pytest_result.status == "failed") or (
+            pytest_result.status == "sandbox_env_error"
+            and any(
+                PurePosixPath(p).name in _DEPENDENCY_CONFIG_FILES
+                for p in snapshot.changed_files
+            )
+        )
+        has_blocking_failures = pytest_blocks or any(
             finding.severity in ("CRITICAL", "HIGH")
-            for check in (semgrep_result, secrets_result, skills_result)
+            for check in (pytest_result, semgrep_result, secrets_result, skills_result)
             for finding in check.findings
         )
 
         return DeterministicHarnessReport(
             pytest_result=pytest_result,
+            lint_result=lint_result,
             semgrep_result=semgrep_result,
             secrets_result=secrets_result,
             skills_result=skills_result,
@@ -212,8 +271,17 @@ class DeterministicHarnessRunner:
         snapshot: PRSnapshot,
         junit_xml_path: Path | None,
         target_python: Path | None,
+        profile: RepoProfile | None = None,
     ) -> DeterministicCheckResult:
         t0 = time.perf_counter()
+
+        if profile is not None and not profile.run_tests:
+            return DeterministicCheckResult(
+                name="pytest",
+                status="skipped",
+                summary="Tests disabled by .pr-analyser.yml (run_tests: false).",
+                duration_ms=_elapsed_ms(t0),
+            )
 
         if junit_xml_path is not None and junit_xml_path.exists():
             try:
@@ -254,11 +322,12 @@ class DeterministicHarnessRunner:
                 duration_ms=_elapsed_ms(t0),
             )
 
-        if self.use_docker_sandbox:
+        if self.use_docker_sandbox and (profile is None or profile.sandbox.enabled):
             return run_pytest_in_docker_sandbox(
                 snapshot.worktree_path,
-                image=self.sandbox_image,
+                image=self.sandbox_image or (profile.sandbox.image if profile else None),
                 timeout_seconds=max(self.timeout_seconds, 60),
+                test_command=profile.sandbox.test_command if profile else None,
             )
 
         if target_python is not None and target_python.exists():
@@ -313,6 +382,325 @@ class DeterministicHarnessRunner:
             summary=safe_summary,
             duration_ms=_elapsed_ms(t0),
         )
+
+    def _run_ruff_lint(self, snapshot: PRSnapshot) -> DeterministicCheckResult:
+        t0 = time.perf_counter()
+        if not self.run_ruff:
+            return DeterministicCheckResult(
+                name="ruff",
+                status="skipped",
+                summary="Ruff lint disabled by runner configuration.",
+                duration_ms=_elapsed_ms(t0),
+            )
+
+        wt_root = snapshot.worktree_path.resolve()
+        rel_py_files: list[str] = []
+        for rel in snapshot.changed_files:
+            if not rel.endswith(".py"):
+                continue
+            try:
+                candidate = (wt_root / rel).resolve()
+                if candidate.is_relative_to(wt_root) and candidate.is_file():
+                    rel_py_files.append(candidate.relative_to(wt_root).as_posix())
+            except OSError:
+                continue
+
+        if not rel_py_files:
+            return DeterministicCheckResult(
+                name="ruff",
+                status="skipped",
+                summary="No changed Python files to lint.",
+                duration_ms=_elapsed_ms(t0),
+            )
+
+        venv_ruff = Path(sys.executable).parent / "ruff"
+        if venv_ruff.is_file() and os.access(venv_ruff, os.X_OK):
+            ruff_bin: str | None = str(venv_ruff)
+        else:
+            ruff_bin = shutil.which("ruff")
+
+        if ruff_bin is None:
+            return DeterministicCheckResult(
+                name="ruff",
+                status="skipped",
+                summary="ruff binary not found.",
+                duration_ms=_elapsed_ms(t0),
+            )
+
+        try:
+            proc = subprocess.run(
+                [
+                    str(ruff_bin),
+                    "check",
+                    "--isolated",
+                    "--select",
+                    "E,F,B",
+                    "--no-cache",
+                    "--output-format=json",
+                    "--",
+                    *rel_py_files,
+                ],
+                cwd=snapshot.worktree_path,
+                env=_sanitized_subprocess_env(),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return DeterministicCheckResult(
+                name="ruff",
+                status="error",
+                summary=f"Ruff timed out after {self.timeout_seconds}s.",
+                duration_ms=_elapsed_ms(t0),
+            )
+        except OSError as exc:
+            return DeterministicCheckResult(
+                name="ruff",
+                status="error",
+                summary=f"Ruff execution error: {exc}",
+                duration_ms=_elapsed_ms(t0),
+            )
+
+        try:
+            payload = json.loads(proc.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            return DeterministicCheckResult(
+                name="ruff",
+                status="error",
+                summary=f"Invalid Ruff JSON output: {exc}",
+                duration_ms=_elapsed_ms(t0),
+            )
+
+        if not isinstance(payload, list):
+            return DeterministicCheckResult(
+                name="ruff",
+                status="error",
+                summary="Unexpected Ruff JSON payload format.",
+                duration_ms=_elapsed_ms(t0),
+            )
+
+        if proc.returncode not in (0, 1) and not payload:
+            err_tail = redact_pii_and_secrets(proc.stderr or "").redacted_text[:200]
+            return DeterministicCheckResult(
+                name="ruff",
+                status="error",
+                summary=f"Ruff failed (exit={proc.returncode}): {err_tail}",
+                duration_ms=_elapsed_ms(t0),
+            )
+
+        findings: list[Finding] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "RUFF")
+            message = redact_pii_and_secrets(str(item.get("message") or "")).redacted_text
+            severity: _Severity = "MEDIUM" if code.startswith(("F82", "E9", "B")) else "LOW"
+            file_path = _relative_to_worktree(
+                str(item.get("filename") or ""),
+                snapshot.worktree_path,
+            )
+            loc = item.get("location")
+            row = loc.get("row") if isinstance(loc, dict) else None
+            line_num = int(row) if isinstance(row, int) else None
+            raw_ev = _read_source_line(snapshot.worktree_path, file_path, line_num) or message
+            evidence = redact_pii_and_secrets(raw_ev).redacted_text[:300]
+            findings.append(
+                Finding(
+                    severity=severity,
+                    domain="architecture",
+                    file_path=file_path,
+                    line=line_num,
+                    title=f"Ruff {code}: {message}",
+                    evidence=evidence or f"Ruff {code} triggered.",
+                    recommendation=f"Resolve Ruff rule {code} in {file_path}.",
+                )
+            )
+
+        return DeterministicCheckResult(
+            name="ruff",
+            status="failed" if findings else "passed",
+            summary=f"Ruff linted {len(rel_py_files)} file(s): {len(findings)} issue(s).",
+            duration_ms=_elapsed_ms(t0),
+            findings=findings,
+        )
+
+    def _audit_test_tampering(
+        self,
+        snapshot: PRSnapshot,
+    ) -> tuple[list[Finding], list[str]]:
+        findings: list[Finding] = []
+        warnings: list[str] = []
+
+        modified_tests: set[str] = set()
+        for stat in snapshot.file_stats:
+            if not _is_test_file(stat.path):
+                continue
+            if stat.status.startswith("D"):
+                warnings.append(
+                    f"Test tampering risk: existing test file '{stat.path}' was deleted."
+                )
+                findings.append(
+                    Finding(
+                        severity="MEDIUM",
+                        domain="testing",
+                        file_path=stat.path,
+                        title="Existing test file deleted",
+                        evidence=f"Diff status '{stat.status}' deleted '{stat.path}'.",
+                        recommendation=(
+                            "Restore deleted test coverage or document why tests are obsolete."
+                        ),
+                    )
+                )
+            elif stat.status.startswith("M"):
+                modified_tests.add(stat.path)
+
+        if not modified_tests or not snapshot.diff_patch:
+            return findings, warnings
+
+        counts: dict[str, dict[str, int]] = {
+            path: {"rem_t": 0, "add_t": 0, "rem_a": 0, "add_a": 0}
+            for path in modified_tests
+        }
+        current_file: str | None = None
+        for line in snapshot.diff_patch.splitlines():
+            if line.startswith("diff --git "):
+                parts = line.split(" b/", 1)
+                cand = parts[1].strip() if len(parts) == 2 else ""
+                current_file = cand if cand in modified_tests else None
+                continue
+            if line.startswith("+++ b/"):
+                cand = line[6:].strip()
+                current_file = cand if cand in modified_tests else None
+                continue
+            if current_file is None:
+                continue
+            if line.startswith("-") and not line.startswith("---"):
+                body = line[1:]
+                if _TEST_DEF_RE.search(body):
+                    counts[current_file]["rem_t"] += 1
+                if _ASSERT_RE.search(body):
+                    counts[current_file]["rem_a"] += 1
+            elif line.startswith("+") and not line.startswith("+++"):
+                body = line[1:]
+                if _TEST_DEF_RE.search(body):
+                    counts[current_file]["add_t"] += 1
+                if _ASSERT_RE.search(body):
+                    counts[current_file]["add_a"] += 1
+
+        for path in sorted(modified_tests):
+            c = counts[path]
+            if c["rem_t"] > c["add_t"] or c["rem_a"] > c["add_a"]:
+                warnings.append(
+                    f"Test tampering risk: '{path}' reduced tests "
+                    f"({c['rem_t']}->{c['add_t']}) or assertions "
+                    f"({c['rem_a']}->{c['add_a']})."
+                )
+                findings.append(
+                    Finding(
+                        severity="MEDIUM",
+                        domain="testing",
+                        file_path=path,
+                        title="Test cases or assertions reduced in existing test file",
+                        evidence=(
+                            f"Removed {c['rem_t']} test(s) / {c['rem_a']} assertion(s) vs "
+                            f"added {c['add_t']} test(s) / {c['add_a']} assertion(s)."
+                        ),
+                        recommendation=(
+                            "Preserve existing test assertions and coverage rather than "
+                            "weakening or deleting checks."
+                        ),
+                    )
+                )
+
+        return findings, warnings
+
+    def _run_dual_run_base_tests(
+        self,
+        snapshot: PRSnapshot,
+        profile: RepoProfile,
+        target_python: Path | None,
+    ) -> Finding | None:
+        if not profile.sandbox.dual_run_base_tests:
+            return None
+        if self.base_repo_path is None or not self.base_repo_path.is_dir():
+            return None
+        base_sha = snapshot.pr_ref.base_sha.strip()
+        if not base_sha or base_sha.startswith("-"):
+            return None
+
+        tmp_copy = Path(f"/tmp/pr_analyser_dualrun_{uuid.uuid4().hex[:12]}")
+        try:
+            shutil.copytree(snapshot.worktree_path, tmp_copy, symlinks=False)
+            tests_dir = tmp_copy / "tests"
+            if tests_dir.exists():
+                shutil.rmtree(tests_dir)
+
+            archive_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(self.base_repo_path),
+                    "archive",
+                    "--format=tar",
+                    base_sha,
+                    "tests",
+                ],
+                capture_output=True,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+            if archive_proc.returncode != 0 or not archive_proc.stdout:
+                return None
+
+            with tarfile.open(fileobj=io.BytesIO(archive_proc.stdout), mode="r:") as tar:
+                tar.extractall(tmp_copy, filter="data")
+
+            if target_python is not None and target_python.exists():
+                py_exe = target_python
+            elif (tmp_copy / ".venv/bin/python").exists():
+                py_exe = tmp_copy / ".venv/bin/python"
+            else:
+                py_exe = Path(sys.executable)
+
+            env = _sanitized_subprocess_env({"PYTHONPATH": str(tmp_copy)})
+            test_proc = subprocess.run(
+                [str(py_exe), "-m", "pytest", "-q", "--tb=short"],
+                cwd=tmp_copy,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+            if test_proc.returncode not in (0, 5):
+                raw_out = (test_proc.stdout or test_proc.stderr or "").strip()
+                tail = (
+                    "\n".join(raw_out.splitlines()[-6:])
+                    if raw_out
+                    else f"exit={test_proc.returncode}"
+                )
+                safe_evidence = redact_pii_and_secrets(tail).redacted_text[:400]
+                return Finding(
+                    severity="HIGH",
+                    domain="testing",
+                    file_path="tests",
+                    title="Base test suite regression (Dual-Run)",
+                    evidence=safe_evidence,
+                    recommendation=(
+                        "Fix breaking changes against base-branch tests before merging."
+                    ),
+                )
+        except (OSError, subprocess.TimeoutExpired, tarfile.TarError):
+            return None
+        finally:
+            shutil.rmtree(tmp_copy, ignore_errors=True)
+
+        return None
 
     def _run_semgrep(self, snapshot: PRSnapshot) -> DeterministicCheckResult:
         t0 = time.perf_counter()
@@ -841,7 +1229,8 @@ class DeterministicHarnessRunner:
                 candidate = (wt_root / rel).resolve()
                 if not candidate.is_relative_to(wt_root) or not candidate.is_file():
                     continue
-                if "file://" in candidate.read_text(encoding="utf-8", errors="replace"):
+                content = candidate.read_text(encoding="utf-8", errors="replace")
+                if "file://" in _strip_markdown_code(content):
                     warnings.append(
                         f"Markdown file '{rel}' contains non-portable 'file://' URI."
                     )
@@ -849,3 +1238,13 @@ class DeterministicHarnessRunner:
                 continue
 
         return warnings
+
+
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Remove fenced and inline Markdown code spans before scanning for raw URIs."""
+    without_fences = _FENCED_CODE_RE.sub("", text)
+    return _INLINE_CODE_RE.sub("", without_fences)

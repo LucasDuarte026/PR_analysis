@@ -25,7 +25,7 @@ The system SHALL preserve file-level change statistics for every changed file in
 ---
 
 ## REQ-03: LGPD Zero-PII & Secret Redaction at Trust Boundaries
-The system SHALL deterministically redact emails, Brazilian CPFs, API tokens, bearer tokens, and URL-embedded credentials before sending text to external LLMs, saving reports, or emitting logs.
+The system SHALL deterministically redact emails, Mod-11 validated Brazilian CPFs, PEM private keys, AWS (`AKIA`/`ASIA`), Slack (`xoxb-`/`xoxp-`/`xoxa-`), SendGrid (`SG.`), JWT (`eyJ...`), API/bearer tokens, and URL-embedded credentials before sending text to external LLMs, saving reports, or emitting logs/CLI `queue-status` output. `RepoCache` SHALL use transient `GIT_ASKPASS` and SSRF URL validation.
 
 #### Scenario: Sensitive Payload in Diff or Logs
 - **GIVEN** a diff containing `customer_email = "ana.silva@empresa.com.br"`, `cpf = "123.456.789-01"`, `nvapi-secretToken123456`, and `postgresql://admin:s3cr3t@db:5432/app`
@@ -35,7 +35,7 @@ The system SHALL deterministically redact emails, Brazilian CPFs, API tokens, be
 ---
 
 ## REQ-04: Deterministic Verification Harness
-The system SHALL execute deterministic code, security, and test checks (`pytest` or CI JUnit summary, Semgrep SAST, TruffleHog secrets, SkillSpector when `.agents/skills` exists, and AST Hexagonal boundary checks) prior to LLM review.
+The system SHALL execute deterministic code, security, and test checks (`pytest` or CI JUnit summary, `ruff --isolated --select E,F,B`, Semgrep SAST, TruffleHog secrets, SkillSpector when `.agents/skills` exists, AST Hexagonal boundary checks, and hybrid Test Tampering static + opt-in Dual-Run) prior to LLM review, honoring optional `.pr-analyser.yml` profiles (`config_profile.py`).
 
 #### Scenario: Early PR Without Test Suite
 - **GIVEN** a PR snapshot whose worktree has no `tests/` directory (e.g., `message_integration` PR `#1`)
@@ -50,7 +50,7 @@ The system SHALL execute deterministic code, security, and test checks (`pytest`
 ---
 
 ## REQ-05: Two-Layer Hybrid RAG Without Temporal Leakage
-The system SHALL retrieve modern engineering standards from a persistent local vector index (`RulesVectorIndex`) while restricting codebase search (`SnapshotCodeSearch`) strictly to the active snapshot worktree.
+The system SHALL retrieve modern engineering standards from a persistent local vector index (`RulesVectorIndex`) with project-scope isolation (`global` vs repo scope via auto-migrated SQLite schema), `min_score` thresholding, and `max_chars` budgeting, while restricting domain-prioritized codebase/AST/`file_stats` search (`SnapshotCodeSearch`) strictly to the active snapshot worktree.
 
 #### Scenario: Domain-Filtered Standards Retrieval
 - **GIVEN** indexed Markdown rules across `"security"`, `"architecture"`, and `"testing"` domains
@@ -114,10 +114,23 @@ The system SHALL render a single structured Markdown PR comment containing an ex
 
 ---
 
-## REQ-11: Dual-Mode CLI (`replay`, `ci-comment`, `hitl-demo`, `inspect-thread`)
-The system SHALL expose a clean CLI supporting historical PR replay, CI comment generation/posting, HITL pause/resume demonstration, and SQLite checkpoint inspection.
+## REQ-11: Multi-Mode CLI (`replay`, `ci-comment`, `hitl-demo`, `inspect-thread`, `serve`, `queue-status`, `recomment`)
+The system SHALL expose a clean CLI supporting historical PR replay, CI comment generation/posting, HITL pause/resume demonstration, SQLite checkpoint inspection, local GitHub App webhook serving/queue inspection, and manual PR re-review (`recomment`) that overwrites the existing sticky PR comment (`PATCH`) using GitHub App or `GITHUB_TOKEN` credentials with a fresh `#manual-<timestamp>` `thread_id`.
 
 ---
 
 ## REQ-12: Golden-Set Evals & Telemetry
 The system SHALL include an automated `pytest` Golden-Set evaluation suite measuring verdict accuracy, security detection, deterministic override, and runtime telemetry without leaking PII.
+
+---
+
+## REQ-13: Diff Line Precision, Harness-Aware Prompts & Sandbox Diagnostics
+- `ingest_redact_node` SHALL annotate diff hunks with `[L<n>]` target line numbers (`numbered_diff`) and `valid_line_ranges`, and `validator_node` SHALL normalize out-of-range cited `line` numbers to `None`.
+- `build_specialist_prompts` SHALL suppress `src/domain/` and SkillSpector demands when `architecture_checks` or `skills_result` are `skipped`, and SHALL direct the `testing` specialist to diagnose sandbox dependency gaps when `[sandbox-missing-deps]` appears in `pytest_result.summary`.
+- `run_pytest_in_docker_sandbox` SHALL surface `ModuleNotFoundError`/`ImportError` details with `[sandbox-missing-deps]` and map missing-dependency failures to `sandbox_env_error` (capping `APPROVE` to `COMMENT` when no blocking failures exist), and `_collect_governance_warnings` SHALL ignore `file://` URIs inside Markdown inline/fenced code spans.
+
+---
+
+## REQ-14: Active Prompt-Injection Gate, Cross-File Swap Guard & Deduplication
+- When `injection_warnings` is non-empty, `validator_node` SHALL force `REQUEST_CHANGES` (`[Prompt-Injection Gate]`), emit a `HIGH` security finding, and set `pr_meta["prompt_injection_escalated"] = True`.
+- `validator_node` SHALL merge deterministic harness findings (`_merge_harness_findings`), detect cross-file symbol swaps via `_verify_or_reanchor_citation` (triggering retry while `attempts <= max_retries`, or deterministically re-anchoring `file_path` and re-normalizing `line` after retries are exhausted), and deduplicate overlapping/sandbox-dependency findings via `_deduplicate_findings`.

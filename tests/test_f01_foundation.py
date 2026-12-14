@@ -520,3 +520,50 @@ def test_open_ref_snapshot_on_synthetic_repo(tmp_path: Path) -> None:
     assert wt_path is not None
     assert not wt_path.exists()
     assert "/tmp/pr_analyser_wt_" not in _git(repo, "worktree", "list")
+
+
+def test_redactor_scrubs_pem_aws_slack_sendgrid_and_standalone_jwt() -> None:
+    pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIBOgIBAAJBALeFakeKeyMaterial1234567890\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    aws_temp = "ASIA1234567890ABCDEF"
+    slack_tok = "xoxb-123456789012-1234567890123-abcdef123456"
+    sendgrid_key = "SG.abcdefghijklmnop_1234.qrstuvwxyzABCDEF_567890"
+    jwt_tok = (
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlRlc3QifQ."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    sample = (
+        f"pem:\n{pem}\n"
+        f"aws={aws_key}\n"
+        f"sts={aws_temp}\n"
+        f"slack={slack_tok}\n"
+        f"sg={sendgrid_key}\n"
+        f"jwt={jwt_tok}\n"
+    )
+    res = redact_pii_and_secrets(sample)
+    for secret in (pem, aws_key, aws_temp, slack_tok, sendgrid_key, jwt_tok):
+        assert secret not in res.redacted_text
+    assert res.redaction_counts["secret"] == 6
+
+
+def test_redactor_mod11_cpf_vs_timestamp_and_cpf_context() -> None:
+    valid_bare_cpf = "52998224725"
+    timestamp_11 = "17000000001"
+    invalid_mod11_cpf = "12345678900"
+    sample = (
+        f"user_id = {valid_bare_cpf}\n"
+        f"timestamp_ms = {timestamp_11}\n"
+        f'cpf = "{invalid_mod11_cpf}"\n'
+        f"tax_id: {invalid_mod11_cpf}\n"
+    )
+    res = redact_pii_and_secrets(sample)
+    assert valid_bare_cpf not in res.redacted_text
+    assert f"timestamp_ms = {timestamp_11}" in res.redacted_text
+    assert invalid_mod11_cpf not in res.redacted_text
+    assert res.redaction_counts["cpf"] == 3
+

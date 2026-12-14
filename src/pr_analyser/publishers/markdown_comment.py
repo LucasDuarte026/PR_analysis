@@ -111,6 +111,12 @@ def render_sticky_pr_comment(
         ),
     ]
 
+    lint_raw = harness_report.get("lint_result")
+    if isinstance(lint_raw, dict):
+        lint_status = str(lint_raw.get("status") or "unknown")
+        lint_summary = _escape_table_cell(lint_raw.get("summary") or "")
+        lines.append(f"| **Ruff Static Lint** | `{lint_status}` | {lint_summary} |")
+
     for check_key, label in _HARNESS_CHECK_LABELS:
         check = harness_report.get(check_key)
         if isinstance(check, dict):

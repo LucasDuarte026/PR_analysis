@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Literal
 
+from pr_analyser.harness.docker_sandbox import run_pytest_in_docker_sandbox
 from pr_analyser.schemas import (
     DeterministicCheckResult,
     DeterministicHarnessReport,
@@ -43,6 +44,19 @@ _TRUFFLEHOG_TARGETS: tuple[str, ...] = (
     "docker-compose.yml",
     "docker-compose.prod.yml",
 )
+
+
+_SAFE_ENV_KEYS: frozenset[str] = frozenset(
+    {"PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "TMPDIR"}
+)
+
+
+def _sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal allowlisted env so host secrets never leak to child processes."""
+    env = {key: val for key, val in os.environ.items() if key in _SAFE_ENV_KEYS}
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _elapsed_ms(start: float) -> int:
@@ -146,6 +160,9 @@ class DeterministicHarnessRunner:
         run_semgrep: bool = True,
         run_skillspector: bool = True,
         timeout_seconds: int = 45,
+        use_docker_sandbox: bool = False,
+        sandbox_image: str | None = None,
+        scan_changed_files_only: bool = False,
     ) -> None:
         self.semgrep_config: Path = (
             semgrep_config
@@ -156,6 +173,9 @@ class DeterministicHarnessRunner:
         self.run_semgrep = run_semgrep
         self.run_skillspector = run_skillspector
         self.timeout_seconds = timeout_seconds
+        self.use_docker_sandbox = use_docker_sandbox
+        self.sandbox_image = sandbox_image
+        self.scan_changed_files_only = scan_changed_files_only
 
     def run(
         self,
@@ -234,6 +254,13 @@ class DeterministicHarnessRunner:
                 duration_ms=_elapsed_ms(t0),
             )
 
+        if self.use_docker_sandbox:
+            return run_pytest_in_docker_sandbox(
+                snapshot.worktree_path,
+                image=self.sandbox_image,
+                timeout_seconds=max(self.timeout_seconds, 60),
+            )
+
         if target_python is not None and target_python.exists():
             py_exe = target_python
         elif (snapshot.worktree_path / ".venv/bin/python").exists():
@@ -241,7 +268,7 @@ class DeterministicHarnessRunner:
         else:
             py_exe = Path(sys.executable)
 
-        env = {**os.environ, "PYTHONPATH": str(snapshot.worktree_path)}
+        env = _sanitized_subprocess_env({"PYTHONPATH": str(snapshot.worktree_path)})
         try:
             proc = subprocess.run(
                 [str(py_exe), "-m", "pytest", "-q", "--tb=short"],
@@ -314,20 +341,37 @@ class DeterministicHarnessRunner:
                 duration_ms=_elapsed_ms(t0),
             )
 
-        scan_dirs = [
-            d
-            for d in (snapshot.worktree_path / "src", snapshot.worktree_path / "scripts")
-            if d.is_dir() and any(d.rglob("*.py"))
-        ]
-        if not scan_dirs:
-            return DeterministicCheckResult(
-                name="semgrep",
-                status="skipped",
-                summary="No Python files under src/ or scripts/.",
-                duration_ms=_elapsed_ms(t0),
-            )
+        if self.scan_changed_files_only:
+            wt_root = snapshot.worktree_path.resolve()
+            scan_dirs = []
+            for rel in snapshot.changed_files:
+                if not rel.endswith(".py"):
+                    continue
+                candidate = (wt_root / rel).resolve()
+                if candidate.is_relative_to(wt_root) and candidate.is_file():
+                    scan_dirs.append(candidate)
+            if not scan_dirs:
+                return DeterministicCheckResult(
+                    name="semgrep",
+                    status="skipped",
+                    summary="No changed Python files in PR snapshot.",
+                    duration_ms=_elapsed_ms(t0),
+                )
+        else:
+            scan_dirs = [
+                d
+                for d in (snapshot.worktree_path / "src", snapshot.worktree_path / "scripts")
+                if d.is_dir() and any(d.rglob("*.py"))
+            ]
+            if not scan_dirs:
+                return DeterministicCheckResult(
+                    name="semgrep",
+                    status="skipped",
+                    summary="No Python files under src/ or scripts/.",
+                    duration_ms=_elapsed_ms(t0),
+                )
 
-        env = {**os.environ, "SEMGREP_SEND_METRICS": "off"}
+        env = _sanitized_subprocess_env({"SEMGREP_SEND_METRICS": "off"})
         try:
             proc = subprocess.run(
                 [
@@ -429,11 +473,19 @@ class DeterministicHarnessRunner:
                 duration_ms=_elapsed_ms(t0),
             )
 
-        targets = [
-            snapshot.worktree_path / name
-            for name in _TRUFFLEHOG_TARGETS
-            if (snapshot.worktree_path / name).exists()
-        ]
+        if self.scan_changed_files_only:
+            wt_root = snapshot.worktree_path.resolve()
+            targets = []
+            for rel in snapshot.changed_files:
+                candidate = (wt_root / rel).resolve()
+                if candidate.is_relative_to(wt_root) and candidate.is_file():
+                    targets.append(candidate)
+        else:
+            targets = [
+                snapshot.worktree_path / name
+                for name in _TRUFFLEHOG_TARGETS
+                if (snapshot.worktree_path / name).exists()
+            ]
         if not targets:
             return DeterministicCheckResult(
                 name="secrets",

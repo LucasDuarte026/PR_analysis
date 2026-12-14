@@ -8,7 +8,7 @@ PYTEST := .venv/bin/pytest
 RUFF := .venv/bin/ruff
 REPO ?= ../message_integration
 
-.PHONY: help setup lint test evals check replay security-audit security-quick security-secrets security-sast security-infra security-skills
+.PHONY: help setup lint test evals check replay serve queue-status tunnel build-sandbox security-audit security-quick security-secrets security-sast security-infra security-skills
 
 help: ## Show available Makefile targets
 	@echo "PR_analyser v$(APP_VERSION) — Available commands:"
@@ -37,6 +37,18 @@ check: lint ## Run full verification suite (Ruff + compileall + all Pytest suite
 
 replay: ## Run Time-Travel PR replay against REPO (default: ../message_integration)
 	$(PYTHON) -m pr_analyser.cli replay --repo $(REPO)
+
+serve: ## Start local GitHub App webhook centralizer on 127.0.0.1:8787
+	$(PYTHON) -m pr_analyser.cli serve --host 127.0.0.1 --port 8787
+
+queue-status: ## Inspect recent webhook review jobs in SQLite queue
+	$(PYTHON) -m pr_analyser.cli queue-status --db reports/webhook_jobs.sqlite3
+
+tunnel: ## Open 1-hour ngrok webhook tunnel on port 8787
+	timeout 1h ngrok http --url=catcher-unclip-ferris.ngrok-free.dev 8787
+
+build-sandbox: ## Build isolated Docker pytest sandbox image (pr-analyser-sandbox:py312)
+	docker build -f Dockerfile.sandbox -t pr-analyser-sandbox:py312 .
 
 # --- [ SECURITY & DEVSECOPS (4 LAYERS) ] ---
 

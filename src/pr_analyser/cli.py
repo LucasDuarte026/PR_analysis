@@ -461,6 +461,42 @@ def _cmd_inspect_thread(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from pr_analyser.server.webhook_app import WebhookServerConfig, create_webhook_app
+
+    config = WebhookServerConfig.from_env(
+        jobs_db_path=Path(args.db) if args.db else None,
+        kb_dir=Path(args.kb_dir) if args.kb_dir else None,
+        repo_cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+        use_docker_sandbox=not bool(args.no_docker_sandbox),
+        sandbox_image=args.sandbox_image,
+        offline=bool(args.offline),
+        post_comments=not bool(args.no_post),
+    )
+    app = create_webhook_app(config)
+    uvicorn.run(app, host=str(args.host), port=int(args.port), log_level="info")
+    return 0
+
+
+def _cmd_queue_status(args: argparse.Namespace) -> int:
+    from pr_analyser.server.queue import WebhookJobQueue
+
+    db_path = Path(args.db)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Webhook jobs database not found: {db_path}")
+
+    queue = WebhookJobQueue(db_path)
+    payload = {
+        "db": str(db_path),
+        "counts": queue.counts_by_status(),
+        "recent": [job.to_dict() for job in queue.list_recent(limit=int(args.limit))],
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ArgumentParser for ``pr_analyser.cli``."""
     parser = argparse.ArgumentParser(
@@ -524,6 +560,27 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("--db", type=Path, required=True)
     inspect_p.add_argument("--thread-id", type=str, required=True)
 
+    serve_p = subparsers.add_parser(
+        "serve",
+        help="Run the local GitHub App webhook centralizer on 127.0.0.1:8787.",
+    )
+    serve_p.add_argument("--host", type=str, default="127.0.0.1")
+    serve_p.add_argument("--port", type=int, default=8787)
+    serve_p.add_argument("--db", type=Path, default=Path("reports/webhook_jobs.sqlite3"))
+    serve_p.add_argument("--kb-dir", type=Path, default=None)
+    serve_p.add_argument("--cache-dir", type=Path, default=None)
+    serve_p.add_argument("--sandbox-image", type=str, default=None)
+    serve_p.add_argument("--no-docker-sandbox", action="store_true")
+    serve_p.add_argument("--no-post", action="store_true")
+    serve_p.add_argument("--offline", action="store_true")
+
+    queue_p = subparsers.add_parser(
+        "queue-status",
+        help="Show counts and recent jobs from the local webhook SQLite queue.",
+    )
+    queue_p.add_argument("--db", type=Path, default=Path("reports/webhook_jobs.sqlite3"))
+    queue_p.add_argument("--limit", type=int, default=20)
+
     return parser
 
 
@@ -540,6 +597,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_hitl_demo(args)
     if args.command == "inspect-thread":
         return _cmd_inspect_thread(args)
+    if args.command == "serve":
+        return _cmd_serve(args)
+    if args.command == "queue-status":
+        return _cmd_queue_status(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

@@ -8,7 +8,7 @@ PYTEST := .venv/bin/pytest
 RUFF := .venv/bin/ruff
 REPO ?= ../message_integration
 
-.PHONY: help setup lint test evals check replay serve queue-status tunnel build-sandbox security-audit security-quick security-secrets security-sast security-infra security-skills
+.PHONY: help setup lint test evals check replay serve queue-status tunnel webhook-session build-sandbox security-audit security-quick security-secrets security-sast security-infra security-skills
 
 help: ## Show available Makefile targets
 	@echo "PR_analyser v$(APP_VERSION) — Available commands:"
@@ -46,6 +46,9 @@ queue-status: ## Inspect recent webhook review jobs in SQLite queue
 
 tunnel: ## Open 1-hour ngrok webhook tunnel on port 8787
 	timeout 1h ngrok http --url=catcher-unclip-ferris.ngrok-free.dev 8787
+
+webhook-session: ## Start local webhook server + 1h ngrok tunnel with auto-cleanup
+	./scripts/webhook_session.sh
 
 build-sandbox: ## Build isolated Docker pytest sandbox image (pr-analyser-sandbox:py312)
 	docker build -f Dockerfile.sandbox -t pr-analyser-sandbox:py312 .

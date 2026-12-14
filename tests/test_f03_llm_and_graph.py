@@ -672,6 +672,77 @@ def test_cascading_client_ci_openai_override_when_no_litellm_key(
     assert metrics.model_used == "gpt-4o-mini"
 
 
+def test_cascading_llm_ci_override_nemotron_disables_thinking_and_cascades_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "PR_ANALYSER_LITELLM_API_KEY",
+        "LITELLM_API_KEY",
+        "PR_ANALYSER_LITELLM_BASE_URL",
+        "LITELLM_BASE_URL",
+        "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_TIMEOUT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "nvapi-primaryKey123456")
+    monkeypatch.setenv("PR_ANALYSER_LLM_FALLBACK_API_KEY", "nvapi-fallbackKey123456")
+    monkeypatch.setenv("PR_ANALYSER_LLM_BASE_URL", "https://integrate.api.nvidia.com/v1")
+    monkeypatch.setenv("PR_ANALYSER_LLM_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+    monkeypatch.setenv("PR_ANALYSER_LLM_FALLBACK_MODELS", "z-ai/glm-5.3-flash")
+
+    captured_requests: list[dict[str, Any]] = []
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        captured_requests.append(
+            {"url": url, "headers": headers, "json": json, "timeout": timeout}
+        )
+        if len(captured_requests) == 1:
+            raise httpx.ReadTimeout("The read operation timed out")
+        return _FakeHTTPResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"domain": "architecture", "summary": "Fallback OK", '
+                                '"findings": [], "confidence": 0.9}'
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12},
+            },
+        )
+
+    client = CascadingLLMClient(http_post=fake_post, env_files=[])
+    report, metrics = client.generate_structured(
+        system_prompt="Architecture review",
+        user_prompt="Diff",
+        response_model=SpecialistReport,
+        node_name="specialist:architecture",
+    )
+
+    assert isinstance(report, SpecialistReport)
+    assert len(captured_requests) == 2
+    assert captured_requests[0]["json"]["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert captured_requests[0]["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured_requests[0]["timeout"] == 120
+    assert captured_requests[0]["headers"]["Authorization"] == "Bearer nvapi-primaryKey123456"
+    assert captured_requests[1]["json"]["model"] == "z-ai/glm-5.3-flash"
+    assert "chat_template_kwargs" not in captured_requests[1]["json"]
+    assert captured_requests[1]["headers"]["Authorization"] == "Bearer nvapi-fallbackKey123456"
+    assert metrics.model_used == "z-ai/glm-5.3-flash"
+
+
 # ---------------------------------------------------------------------------
 # 3. DeterministicHeuristicLLMClient (REQ-06)
 # ---------------------------------------------------------------------------

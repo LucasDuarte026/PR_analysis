@@ -213,15 +213,35 @@ class CascadingLLMClient:
                     )
                     or "https://api.openai.com/v1"
                 )
+                override_timeout = _parse_positive_int(
+                    self._read_credential_var(
+                        "PR_ANALYSER_LLM_TIMEOUT", env_files=local_env_files
+                    ),
+                    DEFAULT_LITELLM_TIMEOUT_SECONDS,
+                )
+                override_fallbacks = self._read_credential_var(
+                    "PR_ANALYSER_LLM_FALLBACK_MODELS", env_files=local_env_files
+                )
+                override_models: list[str] = [override_model]
+                if override_fallbacks:
+                    for item in override_fallbacks.split(","):
+                        candidate = item.strip()
+                        if candidate and candidate not in override_models:
+                            override_models.append(candidate)
                 self.endpoints = [
                     ModelEndpointConfig(
-                        model=override_model,
-                        api_key_env="OPENAI_API_KEY",
-                        fallback_env=None,
+                        model=model_name,
+                        api_key_env=(
+                            "OPENAI_API_KEY"
+                            if idx == 0
+                            else "PR_ANALYSER_LLM_FALLBACK_API_KEY"
+                        ),
+                        fallback_env=None if idx == 0 else "OPENAI_API_KEY",
                         base_url=override_base,
-                        timeout_seconds=60,
-                        disable_thinking=False,
+                        timeout_seconds=override_timeout,
+                        disable_thinking=_is_nemotron_model(model_name),
                     )
+                    for idx, model_name in enumerate(override_models)
                 ]
             else:
                 litellm_base_url = self._read_credential_var(

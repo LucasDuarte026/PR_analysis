@@ -448,6 +448,230 @@ def test_cascading_client_raises_runtime_error_without_leaking_keys(
     assert "[REDACTED_SECRET]" in msg
 
 
+def test_cascading_client_defaults_to_litellm_gateway_with_virtual_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "LITELLM_API_KEY",
+        "PR_ANALYSER_LITELLM_BASE_URL",
+        "LITELLM_BASE_URL",
+        "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_TIMEOUT",
+        "OPENAI_API_KEY",
+        "PR_ANALYSER_LLM_MODEL",
+        "PR_ANALYSER_LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PR_ANALYSER_LITELLM_API_KEY", "sk-litellmVirtualKey123456")
+
+    captured_requests: list[dict[str, Any]] = []
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        captured_requests.append(
+            {"url": url, "headers": headers, "json": json, "timeout": timeout}
+        )
+        return _FakeHTTPResponse(
+            200,
+            {
+                "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"domain": "security", "summary": "Gateway OK", '
+                                '"findings": [], "confidence": 0.95}'
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 18},
+            },
+        )
+
+    client = CascadingLLMClient(http_post=fake_post, env_files=[])
+    report, metrics = client.generate_structured(
+        system_prompt="Security review",
+        user_prompt="Clean diff",
+        response_model=SpecialistReport,
+        node_name="specialist:security",
+    )
+
+    assert isinstance(report, SpecialistReport)
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req["url"] == "http://127.0.0.1:4000/v1/chat/completions"
+    assert req["headers"]["Authorization"] == "Bearer sk-litellmVirtualKey123456"
+    assert req["json"]["model"] == "maestro-primary"
+    assert req["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert metrics.model_used == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+
+def test_cascading_client_litellm_strict_failure_does_not_bypass_to_nvidia_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for var in (
+        "PR_ANALYSER_LITELLM_API_KEY",
+        "LITELLM_API_KEY",
+        "PR_ANALYSER_LITELLM_BASE_URL",
+        "LITELLM_BASE_URL",
+        "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_TIMEOUT",
+        "OPENAI_API_KEY",
+        "PR_ANALYSER_LLM_MODEL",
+        "PR_ANALYSER_LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    tmp_maestro_env = tmp_path / ".env"
+    tmp_maestro_env.write_text(
+        "NVIDIA_API_NEMOTROM_3_5_LIGHTNING_30B_KEY=nvapi-shouldNeverBeUsed12345\n"
+        "NVIDIA_API_KEY=nvapi-shouldNeverBeUsed99999\n",
+        encoding="utf-8",
+    )
+
+    call_count = 0
+
+    def fake_post(*args: Any, **kwargs: Any) -> _FakeHTTPResponse:
+        nonlocal call_count
+        del args, kwargs
+        call_count += 1
+        return _FakeHTTPResponse(200, {})
+
+    client = CascadingLLMClient(http_post=fake_post, env_files=[tmp_maestro_env])
+    with pytest.raises(RuntimeError) as exc_info:
+        client.generate_structured(
+            system_prompt="sys",
+            user_prompt="usr",
+            response_model=SpecialistReport,
+            node_name="specialist:security",
+        )
+
+    assert call_count == 0
+    assert "PR_ANALYSER_LITELLM_API_KEY" in str(exc_info.value)
+
+
+def test_cascading_client_short_circuits_same_base_url_on_connect_error_without_leaking_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "LITELLM_API_KEY",
+        "PR_ANALYSER_LITELLM_BASE_URL",
+        "LITELLM_BASE_URL",
+        "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_TIMEOUT",
+        "OPENAI_API_KEY",
+        "PR_ANALYSER_LLM_MODEL",
+        "PR_ANALYSER_LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    secret_key = "sk-secretLiteLLMKey999999"
+    monkeypatch.setenv("PR_ANALYSER_LITELLM_API_KEY", secret_key)
+    monkeypatch.setenv(
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "maestro-fallback-1,maestro-fallback-2",
+    )
+
+    call_count = 0
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        nonlocal call_count
+        del url, headers, json, timeout
+        call_count += 1
+        raise httpx.ConnectError(f"Connection refused for {secret_key}")
+
+    client = CascadingLLMClient(http_post=fake_post, env_files=[])
+    with pytest.raises(RuntimeError) as exc_info:
+        client.generate_structured(
+            system_prompt="sys",
+            user_prompt="usr",
+            response_model=SpecialistReport,
+            node_name="specialist:testing",
+        )
+
+    msg = str(exc_info.value)
+    assert call_count == 1
+    assert secret_key not in msg
+    assert "[REDACTED_SECRET]" in msg
+
+
+def test_cascading_client_ci_openai_override_when_no_litellm_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "PR_ANALYSER_LITELLM_API_KEY",
+        "LITELLM_API_KEY",
+        "PR_ANALYSER_LITELLM_BASE_URL",
+        "LITELLM_BASE_URL",
+        "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_TIMEOUT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-ciOpenAiKey123456")
+    monkeypatch.setenv("PR_ANALYSER_LLM_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("PR_ANALYSER_LLM_BASE_URL", "https://api.openai.com/v1")
+
+    captured_requests: list[dict[str, Any]] = []
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        captured_requests.append(
+            {"url": url, "headers": headers, "json": json, "timeout": timeout}
+        )
+        return _FakeHTTPResponse(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"domain": "architecture", "summary": "CI Override OK", '
+                                '"findings": [], "confidence": 0.9}'
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 12},
+            },
+        )
+
+    client = CascadingLLMClient(http_post=fake_post, env_files=[])
+    report, metrics = client.generate_structured(
+        system_prompt="Architecture review",
+        user_prompt="Diff",
+        response_model=SpecialistReport,
+        node_name="specialist:architecture",
+    )
+
+    assert isinstance(report, SpecialistReport)
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["url"] == "https://api.openai.com/v1/chat/completions"
+    assert captured_requests[0]["json"]["model"] == "gpt-4o-mini"
+    assert metrics.model_used == "gpt-4o-mini"
+
+
 # ---------------------------------------------------------------------------
 # 3. DeterministicHeuristicLLMClient (REQ-06)
 # ---------------------------------------------------------------------------

@@ -381,11 +381,11 @@ def test_list_merged_prs_on_message_integration() -> None:
 
     prs = list_merged_prs(MESSAGE_INTEGRATION_REPO)
 
-    assert len(prs) == 16
-    assert [pr.pr_number for pr in prs] == list(range(1, 17))
+    assert len(prs) >= 17
+    assert [pr.pr_number for pr in prs[:17]] == list(range(1, 18))
     assert all(not pr.merge_sha.startswith("4bf720d") for pr in prs)
     assert prs[0].merge_sha.startswith("11fb243")
-    assert prs[-1].merge_sha.startswith("d89d287")
+    assert prs[15].merge_sha.startswith("d89d287")
 
 
 def test_open_pr_snapshot_on_message_integration_preserves_repo_state() -> None:

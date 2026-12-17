@@ -40,8 +40,9 @@ jobs:
       - name: Analyze PR and post sticky comment
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.NVIDIA_API_NEMOTROM_3_5_LIGHTNING_30B_KEY || secrets.NVIDIA_API_GLM_5_3_FLASH_KEY || secrets.NVIDIA_API_KEY || secrets.OPENAI_API_KEY }}
+          PR_ANALYSER_LLM_BASE_URL: ${{ secrets.NVIDIA_API_BASE_URL || vars.PR_ANALYSER_LLM_BASE_URL || 'https://integrate.api.nvidia.com/v1' }}
+          PR_ANALYSER_LLM_MODEL: ${{ vars.PR_ANALYSER_LLM_MODEL || (secrets.NVIDIA_API_NEMOTROM_3_5_LIGHTNING_30B_KEY != '' && 'nvidia/nemotron-3.5-lightning-30b-a3b') || 'z-ai/glm-5.3-flash' }}
         run: |
           /tmp/pr_analyser/.venv/bin/python -m pr_analyser.cli ci-comment \
             --repo . \

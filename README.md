@@ -1,8 +1,8 @@
 # PR_analyser
 
 [![Release Status](https://img.shields.io/badge/Release-STABLE-success?style=for-the-badge)](./docs/CHANGELOG.md)
-[![Version](https://img.shields.io/badge/Version-1.0.0-blue?style=for-the-badge)](./VERSION)
-[![Tests](https://img.shields.io/badge/Tests-77%20Passed%20(89%25%20Cov)-brightgreen?style=for-the-badge)](./docs/testing_guidelines.md)
+[![Version](https://img.shields.io/badge/Version-1.1.0-blue?style=for-the-badge)](./VERSION)
+[![Tests](https://img.shields.io/badge/Tests-101%20Passed-brightgreen?style=for-the-badge)](./docs/testing_guidelines.md)
 [![Python Version](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge)](https://www.python.org/)
 [![Orchestration](https://img.shields.io/badge/Orchestration-LangGraph%20Stateful-FF6F00?style=for-the-badge)](./docs/architecture.md)
 [![Security](https://img.shields.io/badge/Security-4--Layer%20DevSecOps%20%7C%20Zero--PII-critical?style=for-the-badge)](./SECURITY.md)
@@ -59,18 +59,20 @@ flowchart TD
 
 ## Key Platform Pillars & Capabilities
 
-1. **Deterministic Harness & Hard Override (`src/pr_analyser/harness/`, `graph/nodes.py`):**
-   - Executes `pytest` (or parses `--junit-xml`), Semgrep (`config/semgrep_rules.yml`), TruffleHog (`--only-verified`), SkillSpector, and Python AST Hexagonal import checks (`src/domain/` isolation).
-   - `validator_node` verifies every cited `file_path` against `changed_files` / `worktree` and enforces a deterministic `REQUEST_CHANGES` override whenever `has_blocking_failures` is true or `pytest` failed.
+1. **Deterministic Harness & Hard Override (`src/pr_analyser/harness/`, `config_profile.py`, `graph/nodes.py`):**
+   - Executes `pytest` (or parses `--junit-xml`), `ruff --isolated --select E,F,B`, Semgrep (`config/semgrep_rules.yml`), TruffleHog (`--only-verified`), SkillSpector, Python AST Hexagonal import checks (`src/domain/` isolation), and hybrid Test Tampering detection (static diff check + opt-in Dual-Run).
+   - Supports per-repository `.pr-analyser.yml` profiles (`config_profile.py`) and a `sandbox_env_error` policy that caps `APPROVE` to `COMMENT` when sandbox dependencies are missing.
+   - `validator_node` enforces the Active Prompt-Injection Gate, merges deterministic harness findings, verifies every cited `file_path` (including cross-file citation swap detection/re-anchoring via `_verify_or_reanchor_citation`), deduplicates findings (`_deduplicate_findings`), and enforces `REQUEST_CHANGES` whenever `has_blocking_failures` is true or `pytest` failed.
 2. **Parallel `Send` Specialists & Bounded Self-Correction (`src/pr_analyser/graph/`):**
    - Eliminates *context rot* by isolating context per role (`security`, `architecture`, `testing`) via LangGraph `Send` map-reduce and `Annotated[list, operator.add]` state reducers.
-   - Runs a bounded Evaluator-Optimizer loop (`max_validation_retries=2`) when citations or verdicts violate harness constraints.
+   - Runs a bounded Evaluator-Optimizer loop (`max_validation_retries=2`) when citations, cross-file symbol swaps, or verdicts violate harness constraints.
 3. **2-Layer Hybrid RAG & Smart Diff Budgeting (`src/pr_analyser/rag/`, `git_loader/`):**
-   - **Layer 1 (`RulesVectorIndex`):** SQLite-persisted L2-normalized TF-IDF (`1-2` ngrams) cosine retrieval over `knowledge_base/*.md`, filtered by specialist domain (zero `pickle`).
-   - **Layer 2 (`SnapshotCodeSearch`):** Path-confined lexical regex + Python AST inspector operating strictly inside `/tmp/` detached `git worktree` snapshots (zero temporal leakage).
+   - **Layer 1 (`RulesVectorIndex`):** SQLite-persisted L2-normalized TF-IDF (`1-2` ngrams) cosine retrieval over `knowledge_base/*.md` with project-scope isolation (`global` vs `message_integration` via auto-migrated SQLite schema), `min_score` thresholding, and `max_chars` budgeting (zero `pickle`).
+   - **Layer 2 (`SnapshotCodeSearch`):** Path-confined lexical regex + domain-prioritized Python AST & `file_stats` inspector operating strictly inside `/tmp/` detached `git worktree` snapshots (zero temporal leakage).
+   - **Hardened Git Cache & Zero-PII (`RepoCache`, `pii_redactor.py`):** Uses `GIT_ASKPASS` + SSRF guards in `RepoCache`, redacts PEM/AWS/Slack/SendGrid/JWT secrets and Mod-11 validated CPFs, and scrubs `queue-status` output.
    - **Smart Diff Budgeting:** Preserves 100% file `--numstat`/`--name-status` metadata while filtering bulk vendor/compiled paths (e.g., `.agents_export/`, `html_compiled/`) and prioritizing `src/`, `scripts/`, `Dockerfile*`, and `tests/` inside a `24,000`-char diff budget.
-4. **Maestro-Style Cascading LLM Client & Durable HITL (`src/pr_analyser/llm/`, `SqliteSaver`):**
-   - Cascades across external NVIDIA NIM endpoints (`nemotron-3.5-super-vl-120b` -> `mistral-large-4-1t` -> `nemotron-3.5-lightning-30b` -> `glm-5.3-flash`) plus `OPENAI_API_KEY` override, stripping `<think>` blocks and retrying Pydantic schema parsing.
+4. **Local LiteLLM Gateway & Durable HITL (`src/pr_analyser/llm/`, `SqliteSaver`):**
+   - Routes LLM requests through the local Maestro LiteLLM Gateway (`http://127.0.0.1:4000/v1`, virtual key via `PR_ANALYSER_LITELLM_API_KEY`) with automatic server-side cascade (`maestro-primary` -> `maestro-fallback-1..3`), optional client-side alias fallback (`PR_ANALYSER_LITELLM_FALLBACK_MODELS`), CI `OPENAI_API_KEY` override, `<think>` block stripping, and Pydantic schema retries (strict non-bypass policy: never falls back to direct NVIDIA NIM keys).
    - Persists checkpoints per `thread_id` in `SqliteSaver` (drop-in compatible with `PostgresSaver`) and supports `interrupt()` / `Command(resume=...)` Human-in-the-Loop review gates.
 
 ---
@@ -120,6 +122,11 @@ make security-audit
 
 # 5. Run live HITL pause/resume demonstration
 .venv/bin/python -m pr_analyser.cli hitl-demo --repo ../message_integration --pr 12 --offline
+
+# 6. Manually re-review a GitHub PR and overwrite its sticky comment
+#    (use --dry-run to preview locally, or --no-docker-sandbox to use host Python)
+.venv/bin/python -m pr_analyser.cli recomment --repo owner/repo --pr 1 --dry-run --out-file reports/recomment_pr1.md
+.venv/bin/python -m pr_analyser.cli recomment --repo owner/repo --pr 1 --out-file reports/recomment_pr1.md
 ```
 
 <details>
@@ -134,6 +141,10 @@ make security-audit
 | `make evals` | Runs the 6-scenario Golden-Set evaluation suite (`tests/evals/`). |
 | `make check` | Runs `lint`, `compileall`, and full `pytest` verification. |
 | `make replay` | Runs Time-Travel replay against `REPO` (default `../message_integration`). |
+| `make serve` | Starts the local GitHub App webhook centralizer on `127.0.0.1:8787`. |
+| `make queue-status` | Inspects recent webhook review jobs in the local SQLite queue. |
+| `make tunnel` | Opens a 1-hour `ngrok` webhook tunnel on port `8787`. |
+| `make build-sandbox` | Builds the isolated Docker `pytest` sandbox image (`pr-analyser-sandbox:py312`). |
 | `make security-audit` | Runs all 4 DevSecOps layers (`TruffleHog + Semgrep + Trivy + SkillSpector`). |
 | `make security-quick` | Runs fast pre-commit security checks (`Secrets + SAST + Skills`). |
 | `make security-secrets` | Scans Git history and files via `TruffleHog`. |

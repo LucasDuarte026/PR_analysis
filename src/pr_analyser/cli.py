@@ -1,19 +1,23 @@
-"""Dual-Mode CLI for PR_analyser (replay, ci-comment, hitl-demo, inspect-thread)."""
+"""Multi-mode CLI for PR_analyser (replay, ci-comment, hitl-demo, serve, recomment)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from pr_analyser.config_profile import load_repo_profile
 from pr_analyser.git_loader.time_travel import (
     list_merged_prs,
     open_pr_snapshot,
@@ -31,10 +35,23 @@ from pr_analyser.rag.rules_index import RulesVectorIndex
 from pr_analyser.security.pii_redactor import redact_pii_and_secrets
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def _default_kb_dir() -> Path:
     return _PROJECT_ROOT / "knowledge_base"
+
+
+def _infer_rag_scope(worktree_path: Path, repo_hint: str) -> str:
+    """Infer RAG scope from ``.pr-analyser.yml`` or repository name hint."""
+    profile, _ = load_repo_profile(worktree_path)
+    has_explicit_profile = any(
+        (worktree_path / name).exists() or (worktree_path / name).is_symlink()
+        for name in (".pr-analyser.yml", ".pr_analyser.yml")
+    )
+    if not has_explicit_profile and "message_integration" in repo_hint.lower():
+        return "message_integration"
+    return profile.rag_scope
 
 
 def _build_llm_client(offline: bool) -> LLMProtocol:
@@ -213,6 +230,8 @@ def _cmd_replay(args: argparse.Namespace) -> int:
                     "pr_meta": pr_ref.model_dump(),
                     "worktree_path": str(snapshot.worktree_path),
                     "changed_files": list(snapshot.changed_files),
+                    "file_stats": [s.model_dump() for s in snapshot.file_stats],
+                    "rag_scope": _infer_rag_scope(snapshot.worktree_path, str(repo)),
                     "raw_diff": snapshot.diff_patch,
                     "require_human_approval": False,
                 }
@@ -310,6 +329,11 @@ def _cmd_ci_comment(args: argparse.Namespace) -> int:
                 "pr_meta": snapshot.pr_ref.model_dump(),
                 "worktree_path": str(snapshot.worktree_path),
                 "changed_files": list(snapshot.changed_files),
+                "file_stats": [s.model_dump() for s in snapshot.file_stats],
+                "rag_scope": _infer_rag_scope(
+                    snapshot.worktree_path,
+                    github_repo or str(repo),
+                ),
                 "raw_diff": snapshot.diff_patch,
                 "require_human_approval": False,
             }
@@ -381,6 +405,8 @@ def _cmd_hitl_demo(args: argparse.Namespace) -> int:
                     "pr_meta": pr_ref.model_dump(),
                     "worktree_path": str(snapshot.worktree_path),
                     "changed_files": list(snapshot.changed_files),
+                    "file_stats": [s.model_dump() for s in snapshot.file_stats],
+                    "rag_scope": _infer_rag_scope(snapshot.worktree_path, str(repo)),
                     "raw_diff": snapshot.diff_patch,
                     "require_human_approval": True,
                 },
@@ -461,6 +487,211 @@ def _cmd_inspect_thread(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from pr_analyser.server.webhook_app import WebhookServerConfig, create_webhook_app
+
+    config = WebhookServerConfig.from_env(
+        jobs_db_path=Path(args.db) if args.db else None,
+        kb_dir=Path(args.kb_dir) if args.kb_dir else None,
+        repo_cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+        use_docker_sandbox=not bool(args.no_docker_sandbox),
+        sandbox_image=args.sandbox_image,
+        offline=bool(args.offline),
+        post_comments=not bool(args.no_post),
+    )
+    app = create_webhook_app(config)
+    uvicorn.run(app, host=str(args.host), port=int(args.port), log_level="info")
+    return 0
+
+
+def _cmd_queue_status(args: argparse.Namespace) -> int:
+    from pr_analyser.server.queue import WebhookJobQueue
+
+    db_path = Path(args.db)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Webhook jobs database not found: {db_path}")
+
+    queue = WebhookJobQueue(db_path)
+    payload = {
+        "db": str(db_path),
+        "counts": queue.counts_by_status(),
+        "recent": [job.to_dict() for job in queue.list_recent(limit=int(args.limit))],
+    }
+    print(redact_pii_and_secrets(json.dumps(payload, indent=2)).redacted_text)
+    return 0
+
+
+def _fetch_github_pr_metadata(
+    repo: str,
+    pr_number: int,
+    token: str | None = None,
+    *,
+    api_base: str = "https://api.github.com",
+    http_request: Callable[..., Any] | None = None,
+) -> dict[str, str]:
+    """Fetch base/head SHAs, base ref, and title for a GitHub Pull Request."""
+    clean_repo = (repo or "").strip()
+    if not _REPO_SLUG_RE.match(clean_repo):
+        raise ValueError(f"Invalid GitHub repository '{clean_repo}'; expected 'owner/name'.")
+    if pr_number <= 0:
+        raise ValueError(f"PR number must be positive, got {pr_number}.")
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token and token.strip():
+        headers["Authorization"] = f"Bearer {token.strip()}"
+
+    url = f"{api_base.rstrip('/')}/repos/{clean_repo}/pulls/{pr_number}"
+    req_fn = http_request if http_request is not None else httpx.request
+    try:
+        response = req_fn("GET", url, headers=headers, timeout=20)
+    except (httpx.HTTPError, TimeoutError, OSError) as exc:
+        safe_err = redact_pii_and_secrets(str(exc)).redacted_text[:240]
+        raise RuntimeError(f"GitHub PR metadata request failed: {safe_err}") from None
+
+    status_code = int(getattr(response, "status_code", 200))
+    if status_code >= 400:
+        safe_detail = redact_pii_and_secrets(str(getattr(response, "text", ""))).redacted_text[:240]
+        raise RuntimeError(f"GitHub PR metadata returned HTTP {status_code}: {safe_detail}")
+
+    data = response.json()
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected GitHub PR metadata payload; expected JSON object.")
+
+    base_obj = data.get("base") if isinstance(data.get("base"), dict) else {}
+    head_obj = data.get("head") if isinstance(data.get("head"), dict) else {}
+    base_sha = str(base_obj.get("sha") or "").strip()
+    head_sha = str(head_obj.get("sha") or "").strip()
+    if not base_sha or not head_sha:
+        raise RuntimeError("GitHub PR metadata missing base.sha or head.sha.")
+
+    return {
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "base_ref": str(base_obj.get("ref") or "").strip(),
+        "title": str(data.get("title") or "").strip(),
+    }
+
+
+def _resolve_recomment_token(repo: str, *, dry_run: bool) -> str | None:
+    """Resolve GitHub App installation token (preferred) or GITHUB_TOKEN for recomment."""
+    from pr_analyser.github_app.auth import GitHubAppAuth
+    from pr_analyser.server.webhook_app import _read_setting
+
+    app_id = _read_setting("GITHUB_APP_ID")
+    raw_key_path = _read_setting("GITHUB_APP_PRIVATE_KEY_PATH")
+    if app_id and raw_key_path:
+        key_path = Path(raw_key_path).expanduser()
+        if key_path.is_file():
+            auth = GitHubAppAuth(app_id=app_id, private_key_path=key_path)
+            installation_id = auth.get_repo_installation_id(repo)
+            return auth.get_installation_token(installation_id)
+
+    fallback_token = _read_setting("GITHUB_TOKEN")
+    if fallback_token:
+        return fallback_token
+
+    if not dry_run:
+        raise RuntimeError(
+            "No GitHub App credentials or GITHUB_TOKEN available to post PR comment."
+        )
+    return None
+
+
+def _cmd_recomment(args: argparse.Namespace) -> int:
+    from pr_analyser.git_loader.repo_cache import RepoCache
+    from pr_analyser.harness.runner import DeterministicHarnessRunner
+
+    repo = str(args.repo).strip()
+    pr_number = int(args.pr)
+    dry_run = bool(args.dry_run)
+
+    token = _resolve_recomment_token(repo, dry_run=dry_run)
+    pr_meta = _fetch_github_pr_metadata(repo, pr_number, token=token)
+
+    db_path = Path(args.db) if args.db else Path("reports/checkpoints.sqlite3")
+    kb_dir = Path(args.kb_dir) if args.kb_dir else _default_kb_dir()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    rules_index = _ensure_rules_index(db_path.parent / "rules_index.sqlite3", kb_dir)
+
+    repo_cache = RepoCache(args.cache_dir)
+    harness = DeterministicHarnessRunner(
+        use_docker_sandbox=not bool(args.no_docker_sandbox),
+        sandbox_image=args.sandbox_image,
+        scan_changed_files_only=True,
+    )
+    llm_client = _build_llm_client(bool(args.offline))
+    thread_id = (
+        f"{repo}#pr-{pr_number}@{pr_meta['head_sha'][:12]}"
+        f"#manual-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+    )
+
+    with repo_cache.open_pr_worktree(
+        repo_full_name=repo,
+        pr_number=pr_number,
+        base_sha=pr_meta["base_sha"],
+        head_sha=pr_meta["head_sha"],
+        token=token,
+        base_ref=pr_meta["base_ref"] or None,
+        title=pr_meta["title"],
+    ) as snapshot:
+        with SqliteSaver.from_conn_string(str(db_path)) as checkpointer:
+            graph = build_pr_analyser_graph(
+                llm_client=llm_client,
+                rules_index=rules_index,
+                harness_runner=harness,
+                checkpointer=checkpointer,
+            )
+            initial_state: PRAnalyserState = {
+                "pr_meta": snapshot.pr_ref.model_dump(),
+                "worktree_path": str(snapshot.worktree_path),
+                "changed_files": list(snapshot.changed_files),
+                "file_stats": [s.model_dump() for s in snapshot.file_stats],
+                "rag_scope": _infer_rag_scope(snapshot.worktree_path, repo),
+                "raw_diff": snapshot.diff_patch,
+                "require_human_approval": False,
+            }
+            final_state = graph.invoke(
+                initial_state,
+                config={"configurable": {"thread_id": thread_id}},
+            )
+
+    comment_md = str(final_state.get("final_comment_md") or "")
+    verdict = str((final_state.get("judge_verdict") or {}).get("verdict") or "COMMENT")
+
+    if args.out_file is not None:
+        out_path = Path(args.out_file)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(comment_md, encoding="utf-8")
+
+    if dry_run:
+        post_res: dict[str, Any] = {"action": "dry_run", "comment_id": None, "html_url": ""}
+    else:
+        post_res = GitHubCommentPoster().upsert_pr_comment(
+            repo=repo,
+            pr_number=pr_number,
+            body=comment_md,
+            token=token,
+        )
+
+    summary = {
+        "action": post_res.get("action"),
+        "comment_id": post_res.get("comment_id"),
+        "html_url": post_res.get("html_url", ""),
+        "verdict": verdict,
+        "thread_id": thread_id,
+        "repo": repo,
+        "pr_number": pr_number,
+        "out_file": str(args.out_file) if args.out_file is not None else None,
+    }
+    print(redact_pii_and_secrets(json.dumps(summary, indent=2, default=str)).redacted_text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ArgumentParser for ``pr_analyser.cli``."""
     parser = argparse.ArgumentParser(
@@ -524,6 +755,42 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("--db", type=Path, required=True)
     inspect_p.add_argument("--thread-id", type=str, required=True)
 
+    serve_p = subparsers.add_parser(
+        "serve",
+        help="Run the local GitHub App webhook centralizer on 127.0.0.1:8787.",
+    )
+    serve_p.add_argument("--host", type=str, default="127.0.0.1")
+    serve_p.add_argument("--port", type=int, default=8787)
+    serve_p.add_argument("--db", type=Path, default=Path("reports/webhook_jobs.sqlite3"))
+    serve_p.add_argument("--kb-dir", type=Path, default=None)
+    serve_p.add_argument("--cache-dir", type=Path, default=None)
+    serve_p.add_argument("--sandbox-image", type=str, default=None)
+    serve_p.add_argument("--no-docker-sandbox", action="store_true")
+    serve_p.add_argument("--no-post", action="store_true")
+    serve_p.add_argument("--offline", action="store_true")
+
+    queue_p = subparsers.add_parser(
+        "queue-status",
+        help="Show counts and recent jobs from the local webhook SQLite queue.",
+    )
+    queue_p.add_argument("--db", type=Path, default=Path("reports/webhook_jobs.sqlite3"))
+    queue_p.add_argument("--limit", type=int, default=20)
+
+    recomment_p = subparsers.add_parser(
+        "recomment",
+        help="Manually re-run PR_analyser on a GitHub PR and overwrite its sticky comment.",
+    )
+    recomment_p.add_argument("--repo", type=str, required=True)
+    recomment_p.add_argument("--pr", type=int, required=True)
+    recomment_p.add_argument("--out-file", type=Path, default=None)
+    recomment_p.add_argument("--db", type=Path, default=None)
+    recomment_p.add_argument("--kb-dir", type=Path, default=None)
+    recomment_p.add_argument("--cache-dir", type=Path, default=None)
+    recomment_p.add_argument("--sandbox-image", type=str, default=None)
+    recomment_p.add_argument("--no-docker-sandbox", action="store_true")
+    recomment_p.add_argument("--offline", action="store_true")
+    recomment_p.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -540,6 +807,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_hitl_demo(args)
     if args.command == "inspect-thread":
         return _cmd_inspect_thread(args)
+    if args.command == "serve":
+        return _cmd_serve(args)
+    if args.command == "queue-status":
+        return _cmd_queue_status(args)
+    if args.command == "recomment":
+        return _cmd_recomment(args)
     parser.error(f"Unknown command: {args.command}")
     return 2
 

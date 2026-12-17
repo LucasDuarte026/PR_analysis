@@ -5,9 +5,9 @@ Coordinate deterministic gates, parallel specialist reviews (`Send`), bounded ci
 
 ## Files & Responsibilities
 - **`__init__.py`**: Exports `PRAnalyserState`, `SpecialistTaskState`, `build_pr_analyser_graph`, and `format_sticky_pr_comment`.
-- **`state.py`**: Defines `PRAnalyserState` (`Annotated[list, operator.add]` reducers for `specialist_outputs` and `telemetry_events`) and `SpecialistTaskState`.
-- **`prompts.py`**: Builds concise, domain-focused prompts for `security`, `architecture`, and `testing` specialists and the `judge` synthesizer.
-- **`nodes.py`**: Implements `ingest_redact_node`, `make_harness_node`, `fan_out_specialists`, `make_specialist_worker`, `make_judge_node`, `validator_node` (citation checks + **Hard Harness Override**), `route_after_validation`, `hitl_node` (`interrupt()` + `Command(resume=...)` guard), and `publisher_node`.
+- **`state.py`**: Defines `PRAnalyserState` (`Annotated[list, operator.add]` reducers for `specialist_outputs` and `telemetry_events`, plus `numbered_diff` and `valid_line_ranges`) and `SpecialistTaskState`.
+- **`prompts.py`**: Builds concise, domain-focused prompts for `security`, `architecture`, and `testing` specialists (adapting to skipped harness checks and `[sandbox-missing-deps]` failures, and referencing `[L<n>]` diff lines) and the `judge` synthesizer.
+- **`nodes.py`**: Implements `ingest_redact_node` (with `_annotate_diff_with_line_numbers`), `make_harness_node`, `fan_out_specialists`, `make_specialist_worker`, `make_judge_node`, `validator_node` (citation + hunk line-range normalization + **Hard Harness Override**), `route_after_validation`, `hitl_node` (`interrupt()` + `Command(resume=...)` guard), and `publisher_node`.
 - **`workflow.py`**: Compiles `StateGraph(PRAnalyserState)` with optional `checkpointer` (`SqliteSaver` / `PostgresSaver`-compatible).
 
 ## Strict Auto-Documentation Directive

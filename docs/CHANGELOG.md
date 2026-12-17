@@ -5,6 +5,53 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-14 (Harness Hardening, Scoped RAG, Line-Accurate Validator & Manual Sticky Re-Comment)
+
+### Added
+- **Per-Repository `.pr-analyser.yml` Profile (`src/pr_analyser/config_profile.py`):**
+  - Added `config_profile.py` supporting custom `test_command`, `sandbox_image`, `rag_project_scope`, and opt-in Dual-Run configuration, plus `sandbox_env_error` policy capping `APPROVE` to `COMMENT` when Docker sandbox dependencies are missing.
+- **Hardened Security & Redaction (`src/pr_analyser/git_loader/repo_cache.py`, `src/pr_analyser/security/pii_redactor.py`, `src/pr_analyser/cli.py`):**
+  - Added `GIT_ASKPASS` transient auth and SSRF URL guards to `RepoCache`.
+  - Expanded `pii_redactor.py` with PEM private keys, AWS (`AKIA`/`ASIA`), Slack (`xoxb-`/`xoxp-`/`xoxa-`), SendGrid (`SG.`), JWT (`eyJ...`), and Mod-11 CPF checksum validation; added output redaction to `queue-status`.
+- **Harness & Validator Hardening (`src/pr_analyser/harness/runner.py`, `src/pr_analyser/graph/nodes.py`):**
+  - Added `ruff --isolated --select E,F,B` execution, hybrid Test Tampering detection (static diff check + opt-in Dual-Run), Active Prompt-Injection Gate (`[Prompt-Injection Gate]`), and deterministic harness finding merge (`_merge_harness_findings`).
+  - Added cross-file citation swap guard (`_extract_code_anchors`, `_verify_or_reanchor_citation`) and deterministic finding deduplication (`_deduplicate_findings`) in `validator_node`.
+- **Scoped RAG & Domain-Prioritized AST (`src/pr_analyser/rag/rules_index.py`, `src/pr_analyser/rag/snapshot_search.py`, `src/pr_analyser/graph/nodes.py`):**
+  - Added project-scope filtering (`global` vs `message_integration`) with SQLite auto-migration, `min_score` thresholding, and `max_chars` budgeting in `RulesVectorIndex`, plus domain-prioritized AST and `file_stats` inspection.
+- **Manual Sticky PR Re-Review (`src/pr_analyser/cli.py`, `src/pr_analyser/github_app/auth.py`):**
+  - Added `recomment` CLI subcommand (`--repo`, `--pr`, `--dry-run`, `--no-docker-sandbox`, `--offline`, `--out-file`) to re-run `PR_analyser` with a fresh `#manual-<timestamp>` `thread_id` and overwrite the existing sticky PR comment (`PATCH`).
+  - Added `GitHubAppAuth.get_repo_installation_id()` (`GET /repos/{owner}/{repo}/installation` via JWT) and removed the unused `requests` import from `auth.py`.
+
+### Changed
+- **LangGraph Line Precision & Harness-Aware Prompts (`src/pr_analyser/graph/`):**
+  - Annotated diffs with `[L<n>]` target line prefixes (`numbered_diff`) and `valid_line_ranges` in `ingest_redact_node`; `validator_node` now normalizes out-of-range finding lines to `None`.
+  - Added dynamic `_build_harness_guidance()` in `prompts.py` so `architecture` does not request `src/domain/` or `SkillSpector` when those checks are `skipped`, and `testing` diagnoses sandbox dependency gaps when `[sandbox-missing-deps]` appears.
+- **Docker Sandbox & Governance Accuracy (`src/pr_analyser/harness/`):**
+  - Updated `run_pytest_in_docker_sandbox()` to surface `ModuleNotFoundError`/`ImportError` lines with `[docker-sandbox][sandbox-missing-deps]`.
+  - Updated `_collect_governance_warnings()` with `_strip_markdown_code()` so `file://` mentions inside inline or fenced Markdown code spans do not trigger false-positive warnings.
+- **Test Suite & Documentation:**
+  - Expanded automated test coverage to **133 passing tests** (`ruff check`, `pytest`, and `make check` green) and synchronized `README.md`, `docs/architecture.md`, `docs/sdd_specs.md`, `docs/testing_guidelines.md`, `docs/GUIA_PIPELINE_PR_ANALYSER.md`, and module `README.md` files.
+
+## [1.1.0] - 2026-12-13 (LiteLLM Gateway Core Migration & Phase 1 Local Webhook Centralizer)
+
+### Changed (Core LLM & Baseline Hardening)
+- **LiteLLM Gateway Primary Routing ([`src/pr_analyser/llm/client.py`](../src/pr_analyser/llm/client.py)):**
+  - Migrated `CascadingLLMClient` from direct NVIDIA Integrate endpoints to the local LiteLLM Gateway (`http://127.0.0.1:4000/v1`, alias `maestro-primary`, virtual key `PR_ANALYSER_LITELLM_API_KEY`) with strict non-bypass failure policy, connection-error short-circuiting, and CI OpenAI-compatible override support.
+- **Deterministic Harness Env Hardening ([`src/pr_analyser/harness/runner.py`](../src/pr_analyser/harness/runner.py)):**
+  - Replaced raw `os.environ` inheritance with an allowlisted subprocess environment (`_sanitized_subprocess_env`) so host secrets never leak into target `pytest` runs, and added `scan_changed_files_only` for multi-repo Semgrep/TruffleHog scans.
+- **GitHub Sticky Comment Pagination ([`src/pr_analyser/publishers/github_poster.py`](../src/pr_analyser/publishers/github_poster.py)):**
+  - Added multi-page comment lookup (`page=1..20`) to prevent duplicate sticky comments on PRs with >100 comments.
+
+### Added (Phase 1 — Local Multi-Repo Webhook Centralizer)
+- **GitHub App RS256 Authentication ([`src/pr_analyser/github_app/auth.py`](../src/pr_analyser/github_app/auth.py)):**
+  - Implemented `GitHubAppAuth` with RS256 JWT signing and thread-safe cached installation access tokens.
+- **Multi-Repository Bare Git Cache ([`src/pr_analyser/git_loader/repo_cache.py`](../src/pr_analyser/git_loader/repo_cache.py)):**
+  - Implemented `RepoCache` with per-repo locks, transient `http.extraheader` auth (never persisted to `.git/config`), PR ref fetching, `merge-base` diff alignment, and `/tmp/` worktree isolation.
+- **Isolated Docker Test Sandbox ([`Dockerfile.sandbox`](../Dockerfile.sandbox), [`src/pr_analyser/harness/docker_sandbox.py`](../src/pr_analyser/harness/docker_sandbox.py)):**
+  - Added ephemeral `--network=none --read-only --memory=1g --cpus=1 --pids-limit=128 --user 65534:65534` Docker pytest runner for untrusted PR code.
+- **FastAPI Webhook Server, SQLite Queue & CLI ([`src/pr_analyser/server/`](../src/pr_analyser/server/README.md), [`src/pr_analyser/cli.py`](../src/pr_analyser/cli.py)):**
+  - Added `POST /webhooks/github` (`X-Hub-Signature-256` HMAC-SHA256 verification, `202 Accepted`), `GET /health`, SQLite `WAL` job queue with delivery deduplication and `superseded` push debounce, background worker, CLI `serve` / `queue-status`, and `Makefile` targets (`serve`, `tunnel` with 1h `ngrok` timeout, `build-sandbox`, `queue-status`).
+
 ## [1.0.0] - 2026-11-30 (Dual-Mode LangGraph PR Reviewer, Deterministic Verification Harness, 2-Layer Hybrid RAG & 16-PR Empirical Time-Travel Validation - STABLE)
 
 ### Release Status: **STABLE**

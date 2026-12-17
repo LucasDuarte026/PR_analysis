@@ -1,4 +1,4 @@
-"""Maestro-style cascading external LLM client with Zero-PII boundary and offline heuristic."""
+"""Local LiteLLM Gateway cascading LLM client with Zero-PII trust boundary and offline heuristic."""
 
 from __future__ import annotations
 
@@ -26,6 +26,10 @@ _JSON_SECTION_RE_TEMPLATE = r"<!--\s*JSON:{section}\s*-->\s*```json\s*(.*?)\s*``
 
 _PROJECT_ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
 _MAESTRO_ENV_PATH = Path("/home/luska/Documents/projects/Maestro/.env")
+
+DEFAULT_LITELLM_BASE_URL = "http://127.0.0.1:4000/v1"
+DEFAULT_LITELLM_MODEL = "maestro-primary"
+DEFAULT_LITELLM_TIMEOUT_SECONDS = 120
 
 
 def extract_json_payload(raw_text: str) -> dict[str, Any]:
@@ -72,8 +76,8 @@ class ModelEndpointConfig(BaseModel):
 
     model: str
     api_key_env: str
-    fallback_env: str | None = "NVIDIA_API_KEY"
-    base_url: str = "https://integrate.api.nvidia.com/v1"
+    fallback_env: str | None = "LITELLM_API_KEY"
+    base_url: str = DEFAULT_LITELLM_BASE_URL
     timeout_seconds: int = 60
     disable_thinking: bool = False
     max_tokens: int = 8192
@@ -95,36 +99,59 @@ class LLMProtocol(Protocol):
         ...
 
 
-def _default_cascade_endpoints() -> list[ModelEndpointConfig]:
+def _is_nemotron_model(model_name: str) -> bool:
+    """Return True when the model or LiteLLM alias routes to a Nemotron thinking model."""
+    normalized = model_name.strip()
+    return "nemotron" in normalized.lower() or normalized in {
+        "maestro-primary",
+        "maestro-fallback-1",
+    }
+
+
+def _parse_positive_int(raw_value: str | None, default: int) -> int:
+    if not raw_value:
+        return default
+    try:
+        parsed = int(raw_value.strip())
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _build_litellm_endpoints(
+    base_url: str | None = None,
+    primary_model: str | None = None,
+    fallback_models_csv: str | None = None,
+    timeout_raw: str | None = None,
+) -> list[ModelEndpointConfig]:
+    """Build ordered LiteLLM Gateway endpoint configurations."""
+    resolved_base_url = (base_url or DEFAULT_LITELLM_BASE_URL).strip().rstrip("/")
+    if not resolved_base_url:
+        resolved_base_url = DEFAULT_LITELLM_BASE_URL
+
+    resolved_primary = (primary_model or DEFAULT_LITELLM_MODEL).strip() or DEFAULT_LITELLM_MODEL
+    timeout_seconds = _parse_positive_int(timeout_raw, DEFAULT_LITELLM_TIMEOUT_SECONDS)
+
+    models: list[str] = [resolved_primary]
+    seen: set[str] = {resolved_primary}
+    if fallback_models_csv:
+        for item in fallback_models_csv.split(","):
+            candidate = item.strip()
+            if candidate and candidate not in seen:
+                models.append(candidate)
+                seen.add(candidate)
+
     return [
         ModelEndpointConfig(
-            model="nvidia/nemotron-3.5-super-vl-120b-a12b",
-            api_key_env="NVIDIA_API_NEMOTROM_3_5_LIGHTNING_30B_KEY",
-            disable_thinking=True,
-            timeout_seconds=60,
+            model=model_name,
+            api_key_env="PR_ANALYSER_LITELLM_API_KEY",
+            fallback_env="LITELLM_API_KEY",
+            base_url=resolved_base_url,
+            timeout_seconds=timeout_seconds,
+            disable_thinking=_is_nemotron_model(model_name),
             max_tokens=8192,
-        ),
-        ModelEndpointConfig(
-            model="mistralai/mistral-large-4-1t-a52b",
-            api_key_env="NVIDIA_API_MISTRAL4LARGE_KEY",
-            disable_thinking=False,
-            timeout_seconds=60,
-            max_tokens=8192,
-        ),
-        ModelEndpointConfig(
-            model="nvidia/nemotron-3.5-lightning-30b-a3b",
-            api_key_env="NVIDIA_API_NEMOTROM_3_5_LIGHTNING_30B_KEY",
-            disable_thinking=True,
-            timeout_seconds=45,
-            max_tokens=8192,
-        ),
-        ModelEndpointConfig(
-            model="z-ai/glm-5.3-flash",
-            api_key_env="NVIDIA_API_GLM_5_3_FLASH_KEY",
-            disable_thinking=False,
-            timeout_seconds=30,
-            max_tokens=8192,
-        ),
+        )
+        for model_name in models
     ]
 
 
@@ -165,35 +192,66 @@ class CascadingLLMClient:
         if endpoints is not None:
             self.endpoints: list[ModelEndpointConfig] = list(endpoints)
         else:
-            cascade = _default_cascade_endpoints()
-            openai_key = self._read_credential_var("OPENAI_API_KEY")
-            override_model = self._read_credential_var("PR_ANALYSER_LLM_MODEL")
-            if openai_key and override_model:
+            litellm_api_key = self._read_credential_var(
+                "PR_ANALYSER_LITELLM_API_KEY"
+            ) or self._read_credential_var("LITELLM_API_KEY")
+
+            local_env_files = tuple(
+                path for path in self._env_files if path != _MAESTRO_ENV_PATH
+            )
+            openai_key = self._read_credential_var(
+                "OPENAI_API_KEY", env_files=local_env_files
+            )
+            override_model = self._read_credential_var(
+                "PR_ANALYSER_LLM_MODEL", env_files=local_env_files
+            )
+
+            if not litellm_api_key and openai_key and override_model:
                 override_base = (
-                    self._read_credential_var("PR_ANALYSER_LLM_BASE_URL")
+                    self._read_credential_var(
+                        "PR_ANALYSER_LLM_BASE_URL", env_files=local_env_files
+                    )
                     or "https://api.openai.com/v1"
                 )
-                cascade.insert(
-                    0,
+                self.endpoints = [
                     ModelEndpointConfig(
                         model=override_model,
                         api_key_env="OPENAI_API_KEY",
                         fallback_env=None,
                         base_url=override_base,
-                        timeout_seconds=35,
+                        timeout_seconds=60,
                         disable_thinking=False,
-                    ),
+                    )
+                ]
+            else:
+                litellm_base_url = self._read_credential_var(
+                    "PR_ANALYSER_LITELLM_BASE_URL"
+                ) or self._read_credential_var("LITELLM_BASE_URL")
+                litellm_model = self._read_credential_var("PR_ANALYSER_LITELLM_MODEL")
+                litellm_fallbacks = self._read_credential_var(
+                    "PR_ANALYSER_LITELLM_FALLBACK_MODELS"
                 )
-            self.endpoints = cascade
+                litellm_timeout = self._read_credential_var("PR_ANALYSER_LITELLM_TIMEOUT")
+                self.endpoints = _build_litellm_endpoints(
+                    base_url=litellm_base_url,
+                    primary_model=litellm_model,
+                    fallback_models_csv=litellm_fallbacks,
+                    timeout_raw=litellm_timeout,
+                )
 
-    def _read_credential_var(self, var_name: str | None) -> str | None:
+    def _read_credential_var(
+        self,
+        var_name: str | None,
+        env_files: Sequence[Path] | None = None,
+    ) -> str | None:
         if not var_name:
             return None
         env_val = os.environ.get(var_name)
         if env_val and env_val.strip():
             return env_val.strip()
 
-        for env_path in self._env_files:
+        search_files = self._env_files if env_files is None else env_files
+        for env_path in search_files:
             if not env_path.is_file():
                 continue
             values = dotenv_values(env_path)
@@ -240,8 +298,16 @@ class CascadingLLMClient:
         )
 
         failure_summaries: list[str] = []
+        unreachable_base_urls: set[str] = set()
 
         for idx, endpoint in enumerate(self.endpoints):
+            normalized_base_url = endpoint.base_url.rstrip("/")
+            if normalized_base_url in unreachable_base_urls:
+                failure_summaries.append(
+                    f"{endpoint.model}: skipped (gateway {endpoint.base_url} unreachable)"
+                )
+                continue
+
             api_key = self._resolve_api_key(endpoint)
             if not api_key:
                 failure_summaries.append(
@@ -311,9 +377,10 @@ class CascadingLLMClient:
                     prompt_tokens = int(usage.get("prompt_tokens") or 0)
                     completion_tokens = int(usage.get("completion_tokens") or 0)
 
+                    actual_model = str(body.get("model") or "").strip() or endpoint.model
                     metrics = TelemetryMetrics(
                         node_name=node_name,
-                        model_used=endpoint.model,
+                        model_used=actual_model,
                         latency_ms=latency_ms,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
@@ -332,6 +399,8 @@ class CascadingLLMClient:
                     continue
 
                 except (httpx.HTTPError, requests.RequestException, TimeoutError, OSError) as exc:
+                    if isinstance(exc, (httpx.ConnectError, ConnectionError)):
+                        unreachable_base_urls.add(normalized_base_url)
                     failure_summaries.append(
                         f"{endpoint.model}: transport error ({_sanitize_error_message(exc)})"
                     )

@@ -72,6 +72,6 @@ flowchart TD
    - `git_loader/time_travel.py` isolates all target-repo inspection in detached `/tmp/` worktrees with `finally` cleanup.
    - `rag/snapshot_search.py` confines all filesystem reads and AST parsing strictly under `worktree_path.resolve()`.
 3. **Orchestrator (`graph/`) Depends on Protocols, Not Concrete HTTP Transports:**
-   - `build_pr_analyser_graph` accepts `LLMProtocol`, enabling seamless swapping between `CascadingLLMClient` (live NVIDIA NIM / OpenAI) and `DeterministicHeuristicLLMClient` (offline/tests).
+   - `build_pr_analyser_graph` accepts `LLMProtocol`, enabling seamless swapping between `CascadingLLMClient` (local LiteLLM Gateway / CI OpenAI) and `DeterministicHeuristicLLMClient` (offline/tests).
 4. **No Circular Imports:**
    - Dependencies flow strictly inward/downward from `cli.py` -> `graph/` -> adapters -> `schemas.py`.

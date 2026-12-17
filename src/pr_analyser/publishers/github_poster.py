@@ -99,18 +99,26 @@ class GitHubCommentPoster:
             "X-GitHub-Api-Version": "2022-11-28",
         }
 
-        list_url = f"{self.api_base}/repos/{clean_repo}/issues/{pr_number}/comments?per_page=100"
-        comments = self._call_api("GET", list_url, headers=headers)
-        if not isinstance(comments, list):
-            raise ValueError("Unexpected GitHub comments payload; expected a JSON list.")
-
         existing_comment_id: int | None = None
-        for item in comments:
-            if not isinstance(item, dict):
-                continue
-            item_body = str(item.get("body") or "")
-            if self.STICKY_MARKER in item_body and item.get("id") is not None:
-                existing_comment_id = int(item["id"])
+        for page in range(1, 21):
+            suffix = "" if page == 1 else f"&page={page}"
+            list_url = (
+                f"{self.api_base}/repos/{clean_repo}/issues/{pr_number}/comments"
+                f"?per_page=100{suffix}"
+            )
+            comments = self._call_api("GET", list_url, headers=headers)
+            if not isinstance(comments, list):
+                raise ValueError("Unexpected GitHub comments payload; expected a JSON list.")
+
+            for item in comments:
+                if not isinstance(item, dict):
+                    continue
+                item_body = str(item.get("body") or "")
+                if self.STICKY_MARKER in item_body and item.get("id") is not None:
+                    existing_comment_id = int(item["id"])
+                    break
+
+            if existing_comment_id is not None or len(comments) < 100:
                 break
 
         if existing_comment_id is not None:

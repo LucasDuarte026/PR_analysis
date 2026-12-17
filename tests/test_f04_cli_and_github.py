@@ -729,3 +729,171 @@ def test_github_workflow_yaml_contracts(yaml_path: Path, job_key: str) -> None:
     assert "--junit-xml reports/pytest.xml" in combined_runs
     assert "--post" in combined_runs
     assert "--fail-on-changes-requested" in combined_runs
+
+
+def test_cli_recomment_dry_run_and_live_overwrite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+
+    from pr_analyser import cli
+    from pr_analyser.git_loader.repo_cache import RepoCache
+    from pr_analyser.publishers.github_poster import GitHubCommentPoster
+    from pr_analyser.schemas import MergedPRRef, PRSnapshot
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "src").mkdir()
+    (wt / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(cli, "_resolve_recomment_token", lambda repo, dry_run: "ghs_test_token")
+    monkeypatch.setattr(
+        cli,
+        "_fetch_github_pr_metadata",
+        lambda repo, pr_number, token=None: {
+            "base_sha": "1111aaaa",
+            "head_sha": "2222bbbbcccc",
+            "base_ref": "main",
+            "title": "Test PR",
+        },
+    )
+
+    @contextmanager
+    def fake_open_pr_worktree(self, **_kwargs):  # type: ignore[no-untyped-def]
+        yield PRSnapshot(
+            pr_ref=MergedPRRef(
+                pr_number=1,
+                merge_sha="2222bbbbcccc",
+                base_sha="1111aaaa",
+                head_sha="2222bbbbcccc",
+                merged_at="",
+                title="Test PR",
+            ),
+            worktree_path=wt,
+            changed_files=["src/app.py"],
+            file_stats=[],
+            excluded_bulk_files=0,
+            diff_patch=(
+                "diff --git a/src/app.py b/src/app.py\n"
+                "+++ b/src/app.py\n"
+                "@@ -1,1 +1,1 @@\n"
+                "+x = 1\n"
+            ),
+            diff_truncated=False,
+        )
+
+    monkeypatch.setattr(RepoCache, "open_pr_worktree", fake_open_pr_worktree)
+
+    posted_calls: list[dict[str, object]] = []
+
+    def fake_upsert(self, *, repo: str, pr_number: int, body: str, token: str | None = None):  # type: ignore[no-untyped-def]
+        posted_calls.append({"repo": repo, "pr_number": pr_number, "body": body, "token": token})
+        return {"action": "updated", "comment_id": 999, "html_url": "https://github.com/o/r/pull/1#issuecomment-999"}
+
+    monkeypatch.setattr(GitHubCommentPoster, "upsert_pr_comment", fake_upsert)
+
+    out_md = tmp_path / "recomment.md"
+    rc_dry = cli.main(
+        [
+            "recomment",
+            "--repo",
+            "owner/repo",
+            "--pr",
+            "1",
+            "--db",
+            str(tmp_path / "checkpoints.sqlite3"),
+            "--out-file",
+            str(out_md),
+            "--no-docker-sandbox",
+            "--offline",
+            "--dry-run",
+        ]
+    )
+    assert rc_dry == 0
+    assert posted_calls == []
+    assert out_md.is_file()
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["action"] == "dry_run"
+    assert "#manual-" in dry_payload["thread_id"]
+
+    rc_live = cli.main(
+        [
+            "recomment",
+            "--repo",
+            "owner/repo",
+            "--pr",
+            "1",
+            "--db",
+            str(tmp_path / "checkpoints.sqlite3"),
+            "--no-docker-sandbox",
+            "--offline",
+        ]
+    )
+    assert rc_live == 0
+    assert len(posted_calls) == 1
+    assert posted_calls[0]["repo"] == "owner/repo"
+    assert posted_calls[0]["pr_number"] == 1
+    live_payload = json.loads(capsys.readouterr().out)
+    assert live_payload["action"] == "updated"
+    assert live_payload["comment_id"] == 999
+
+
+def test_cmd_queue_status_redacts_pii_and_secrets(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sqlite3
+
+    from pr_analyser.server.queue import WebhookJobQueue
+
+    db_path = tmp_path / "webhook_jobs.sqlite3"
+    queue = WebhookJobQueue(db_path)
+    secret = "ghp_1234567890abcdef1234567890"
+    email = "alice@example.com"
+    job, reason = queue.enqueue(
+        delivery_id="del-42",
+        repo_full_name="owner/repo",
+        pr_number=42,
+        base_sha="1111aaaa",
+        head_sha="2222bbbb",
+        installation_id=7,
+        pr_title="Normal title",
+        base_ref="main",
+    )
+    assert job is not None
+    assert reason == "queued"
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET pr_title = ?, error_message = ? WHERE job_id = ?",
+            (f"Fix auth for {email}", f"leaked {secret}", job.job_id),
+        )
+        conn.commit()
+
+    rc = cli.main(["queue-status", "--db", str(db_path), "--limit", "5"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert email not in out
+    assert secret not in out
+    assert "[REDACTED_EMAIL]" in out
+    assert "[REDACTED_SECRET]" in out
+    parsed = json.loads(out)
+    assert parsed["counts"]["queued"] == 1
+
+
+
+def test_cli_module_entrypoint_help_has_no_circular_import() -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pr_analyser.cli", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert "recomment" in proc.stdout
+    assert "serve" in proc.stdout

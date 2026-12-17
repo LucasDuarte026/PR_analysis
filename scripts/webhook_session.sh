@@ -8,7 +8,7 @@ PYTHON_BIN="${PROJECT_ROOT}/.venv/bin/python"
 DURATION="${PR_ANALYSER_TUNNEL_DURATION:-1h}"
 PORT="${PR_ANALYSER_WEBHOOK_PORT:-8787}"
 NGROK_DOMAIN="${PR_ANALYSER_NGROK_DOMAIN:-catcher-unclip-ferris.ngrok-free.dev}"
-REPLACE=false
+REPLACE=true
 SERVER_PID=""
 LOG_FILE=""
 
@@ -17,13 +17,15 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Start the local PR_analyser webhook server (127.0.0.1:<port>) and open a
-time-bounded ngrok tunnel, automatically stopping both on timeout or Ctrl+C.
+time-bounded ngrok tunnel, automatically replacing any existing local instance
+and stopping both on timeout or Ctrl+C.
 
 Options:
   --duration <dur>   Tunnel/server lifetime for timeout(1) (default: 1h)
   --port <port>      Local webhook port (default: 8787)
   --url <domain>     Static ngrok domain (default: catcher-unclip-ferris.ngrok-free.dev)
-  --replace          Stop existing local ngrok / pr_analyser.cli serve before starting
+  --replace          Stop existing local ngrok / pr_analyser.cli serve before starting (default)
+  --no-replace       Fail if local ngrok or port <port> is already in use
   -h, --help         Show this help message
 EOF
 }
@@ -47,6 +49,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --replace)
       REPLACE=true
+      shift
+      ;;
+    --no-replace)
+      REPLACE=false
       shift
       ;;
     -h|--help)
@@ -107,17 +113,27 @@ is_port_busy() {
 EXISTING_NGROK_PIDS="$(pgrep -f "ngrok.*${NGROK_DOMAIN}" || true)"
 EXISTING_SERVE_PIDS="$(pgrep -f "pr_analyser\\.cli serve.*--port ${PORT}" || true)"
 
+stop_matching_processes() {
+  local pattern="$1"
+  local label="$2"
+  local pids
+  pids="$(pgrep -f "${pattern}" || true)"
+  if [[ -n "${pids}" ]]; then
+    echo "[webhook-session] Stopping existing ${label} process(es): ${pids//$'\n'/ }"
+    # Send CONT first in case a previous process was left suspended (STAT: T).
+    pkill -CONT -f "${pattern}" 2>/dev/null || true
+    pkill -TERM -f "${pattern}" 2>/dev/null || true
+    sleep 1
+    if pgrep -f "${pattern}" >/dev/null 2>&1; then
+      pkill -KILL -f "${pattern}" 2>/dev/null || true
+      sleep 0.5
+    fi
+  fi
+}
+
 if [[ "${REPLACE}" == "true" ]]; then
-  if [[ -n "${EXISTING_NGROK_PIDS}" ]]; then
-    echo "[webhook-session] Stopping existing local ngrok process(es): ${EXISTING_NGROK_PIDS//$'\n'/ }"
-    pkill -TERM -f "ngrok.*${NGROK_DOMAIN}" || true
-    sleep 1
-  fi
-  if [[ -n "${EXISTING_SERVE_PIDS}" ]]; then
-    echo "[webhook-session] Stopping existing local PR_analyser server(s): ${EXISTING_SERVE_PIDS//$'\n'/ }"
-    pkill -TERM -f "pr_analyser\\.cli serve.*--port ${PORT}" || true
-    sleep 1
-  fi
+  stop_matching_processes "ngrok.*${NGROK_DOMAIN}" "local ngrok"
+  stop_matching_processes "pr_analyser\\.cli serve.*--port ${PORT}" "local PR_analyser server"
 else
   if [[ -n "${EXISTING_NGROK_PIDS}" ]]; then
     echo "Error: Local ngrok already running for '${NGROK_DOMAIN}' (PID: ${EXISTING_NGROK_PIDS//$'\n'/ })." >&2
@@ -163,7 +179,11 @@ echo "[webhook-session] Opening ngrok tunnel https://${NGROK_DOMAIN} -> 127.0.0.
 echo "[webhook-session] Press Ctrl+C anytime to close both tunnel and server."
 
 set +e
-timeout "${DURATION}" ngrok http --url="https://${NGROK_DOMAIN}" "${PORT}"
+NGROK_ARGS=(http --url="https://${NGROK_DOMAIN}" "${PORT}")
+if [[ ! -t 0 ]]; then
+  NGROK_ARGS+=(--log=stdout)
+fi
+timeout --foreground "${DURATION}" ngrok "${NGROK_ARGS[@]}"
 NGROK_RC=$?
 set -e
 

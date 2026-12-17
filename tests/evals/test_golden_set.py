@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import TypeVar
 
+import pytest
 from pydantic import BaseModel
 
 from pr_analyser.graph.workflow import build_pr_analyser_graph
@@ -113,6 +115,10 @@ class _StubbornMockLLM(LLMProtocol):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    shutil.which("semgrep") is None,
+    reason="semgrep binary not installed in environment",
+)
 def test_golden_01_sqli_fstring_caught_and_blocked(tmp_path: Path) -> None:
     wt = tmp_path / "wt_sqli"
     (wt / "src").mkdir(parents=True)

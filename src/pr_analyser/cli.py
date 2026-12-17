@@ -533,7 +533,10 @@ def _fetch_github_pr_metadata(
 ) -> dict[str, str]:
     """Fetch base/head SHAs, base ref, and title for a GitHub Pull Request."""
     clean_repo = (repo or "").strip()
-    if not _REPO_SLUG_RE.match(clean_repo):
+    if not _REPO_SLUG_RE.match(clean_repo) or any(
+        seg in (".", "..") or ".." in seg or seg.startswith((".", "-")) or seg.endswith((".", "-"))
+        for seg in clean_repo.split("/")
+    ):
         raise ValueError(f"Invalid GitHub repository '{clean_repo}'; expected 'owner/name'.")
     if pr_number <= 0:
         raise ValueError(f"PR number must be positive, got {pr_number}.")

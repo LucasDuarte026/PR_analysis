@@ -772,8 +772,9 @@ def test_runner_respects_profile_run_tests_false(tmp_path: Path) -> None:
 def test_run_ruff_lint_catches_unused_import_f401(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     bad_file = tmp_path / "src" / "bad.py"
+    long_comment = "# " + ("a" * 95)
     bad_file.write_text(
-        "import requests\n\n\ndef add(a: int, b: int) -> int:\n    return a + b\n",
+        f"import requests\n\n{long_comment}\n\ndef add(a: int, b: int) -> int:\n    return a + b\n",
         encoding="utf-8",
     )
 
@@ -786,7 +787,9 @@ def test_run_ruff_lint_catches_unused_import_f401(tmp_path: Path) -> None:
     lint_res = runner._run_ruff_lint(
         _make_snapshot(tmp_path, changed_files=["src/bad.py"]),
     )
-    assert lint_res.status == "failed"
+    assert lint_res.status == "advisory"
+    assert "Advisory (non-blocking)" in lint_res.summary
+    assert all("E501" not in f.title for f in lint_res.findings)
     assert any(
         "F401" in f.title and f.file_path == "src/bad.py" and f.line == 1
         for f in lint_res.findings

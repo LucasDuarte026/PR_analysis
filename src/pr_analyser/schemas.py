@@ -65,6 +65,7 @@ class DeterministicCheckResult(BaseModel):
     name: str
     status: Literal[
         "passed",
+        "advisory",
         "failed",
         "no_tests_found",
         "skipped",

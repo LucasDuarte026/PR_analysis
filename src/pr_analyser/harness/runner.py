@@ -435,6 +435,8 @@ class DeterministicHarnessRunner:
                     "--isolated",
                     "--select",
                     "E,F,B",
+                    "--ignore",
+                    "E501",
                     "--no-cache",
                     "--output-format=json",
                     "--",
@@ -497,7 +499,7 @@ class DeterministicHarnessRunner:
                 continue
             code = str(item.get("code") or "RUFF")
             message = redact_pii_and_secrets(str(item.get("message") or "")).redacted_text
-            severity: _Severity = "MEDIUM" if code.startswith(("F82", "E9", "B")) else "LOW"
+            severity: _Severity = "LOW" if code.startswith(("F82", "E9", "B")) else "INFO"
             file_path = _relative_to_worktree(
                 str(item.get("filename") or ""),
                 snapshot.worktree_path,
@@ -515,16 +517,28 @@ class DeterministicHarnessRunner:
                     line=line_num,
                     title=f"Ruff {code}: {message}",
                     evidence=evidence or f"Ruff {code} triggered.",
-                    recommendation=f"Resolve Ruff rule {code} in {file_path}.",
+                    recommendation=f"Optional cleanup: resolve Ruff rule {code} in {file_path}.",
                 )
             )
 
+        total_issues = len(findings)
+        findings.sort(key=lambda f: 0 if f.severity == "LOW" else 1)
+        capped_findings = findings[:5]
+        cap_note = (
+            f" (showing top {len(capped_findings)})"
+            if total_issues > len(capped_findings)
+            else ""
+        )
+
         return DeterministicCheckResult(
             name="ruff",
-            status="failed" if findings else "passed",
-            summary=f"Ruff linted {len(rel_py_files)} file(s): {len(findings)} issue(s).",
+            status="advisory" if capped_findings else "passed",
+            summary=(
+                f"Advisory (non-blocking): Ruff linted {len(rel_py_files)} file(s): "
+                f"{total_issues} issue(s){cap_note}."
+            ),
             duration_ms=_elapsed_ms(t0),
-            findings=findings,
+            findings=capped_findings,
         )
 
     def _audit_test_tampering(

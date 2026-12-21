@@ -235,6 +235,9 @@ def test_docker_sandbox_command_enforces_hardened_flags(tmp_path: Path) -> None:
     assert "--pids-limit=128" in cmd
     assert "--security-opt=no-new-privileges" in cmd
     assert f"{tmp_path.resolve()}:/workspace:ro" in cmd
+    ep_idx = cmd.index("--entrypoint")
+    assert cmd[ep_idx + 1] == ""
+    assert cmd[ep_idx + 2] == "pr-analyser-sandbox:py312"
 
 
 def test_docker_sandbox_maps_exit_codes_and_scrubs_secrets(tmp_path: Path) -> None:

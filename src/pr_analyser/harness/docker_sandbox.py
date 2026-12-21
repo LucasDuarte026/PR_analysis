@@ -66,6 +66,8 @@ def build_docker_pytest_command(
         "HOME=/tmp",
         "-e",
         "PYTHONPATH=/workspace",
+        "--entrypoint",
+        "",
         image,
         *cmd_args,
     ]

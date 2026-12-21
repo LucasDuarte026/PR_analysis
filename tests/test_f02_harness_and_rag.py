@@ -379,6 +379,44 @@ def test_harness_skillspector_uses_baseline_when_regular_file(
     assert "--baseline" not in captured_cmds[0]
 
 
+def test_harness_profile_sandbox_image_overrides_default_env_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = tmp_path / "wt_custom_img"
+    (wt / "tests").mkdir(parents=True)
+    (wt / "tests" / "test_ok.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    (wt / ".pr-analyser.yml").write_text(
+        "stack: python\nsandbox:\n  enabled: true\n  image: maestro:latest\n  test_command: pytest -q --tb=short\n",
+        encoding="utf-8",
+    )
+
+    captured: dict[str, str | None] = {}
+
+    from pr_analyser.config_profile import load_repo_profile
+    from pr_analyser.schemas import DeterministicCheckResult
+
+    def fake_sandbox_result(worktree_path, *, image=None, timeout_seconds=60, test_command=None):
+        del worktree_path, timeout_seconds, test_command
+        captured["image"] = image
+        return DeterministicCheckResult(name="pytest", status="passed", summary="ok", duration_ms=1)
+
+    monkeypatch.setattr("pr_analyser.harness.runner.run_pytest_in_docker_sandbox", fake_sandbox_result)
+
+    snap = _make_snapshot(wt, changed_files=["tests/test_ok.py"])
+    runner = DeterministicHarnessRunner(
+        use_docker_sandbox=True,
+        sandbox_image="pr-analyser-sandbox:py312",
+        run_semgrep=False,
+        run_trufflehog=False,
+        run_skillspector=False,
+    )
+    profile, warnings = load_repo_profile(wt, strict=True)
+    assert warnings == []
+    res = runner._run_pytest(snap, None, None, profile=profile)
+    assert res.status == "passed"
+    assert captured["image"] == "maestro:latest"
+
+
 def test_harness_on_message_integration_pr1_readonly() -> None:
     if not MESSAGE_INTEGRATION_REPO.exists():
         pytest.skip("projects/message_integration repo not present")
@@ -765,6 +803,7 @@ def test_runner_sandbox_env_error_blocking_only_on_dependency_config_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from pr_analyser.config_profile import load_repo_profile
     from pr_analyser.schemas import DeterministicCheckResult
 
     (tmp_path / "src").mkdir()

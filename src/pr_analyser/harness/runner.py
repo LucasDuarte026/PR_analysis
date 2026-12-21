@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from pr_analyser.config_profile import RepoProfile, load_repo_profile
+from pr_analyser.config_profile import DEFAULT_SANDBOX_IMAGE, RepoProfile, load_repo_profile
 from pr_analyser.harness.docker_sandbox import run_pytest_in_docker_sandbox
 from pr_analyser.schemas import (
     DeterministicCheckResult,
@@ -323,9 +323,14 @@ class DeterministicHarnessRunner:
             )
 
         if self.use_docker_sandbox and (profile is None or profile.sandbox.enabled):
+            profile_image = profile.sandbox.image if profile else None
+            if profile_image and profile_image != DEFAULT_SANDBOX_IMAGE:
+                effective_image = profile_image
+            else:
+                effective_image = self.sandbox_image or profile_image
             return run_pytest_in_docker_sandbox(
                 snapshot.worktree_path,
-                image=self.sandbox_image or (profile.sandbox.image if profile else None),
+                image=effective_image,
                 timeout_seconds=max(self.timeout_seconds, 60),
                 test_command=profile.sandbox.test_command if profile else None,
             )

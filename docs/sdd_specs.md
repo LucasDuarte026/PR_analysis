@@ -65,7 +65,7 @@ The system SHALL retrieve modern engineering standards from a persistent local v
 ---
 
 ## REQ-06: Local LiteLLM Gateway & Cascading LLM Client
-The system SHALL route primary LLM requests through the local LiteLLM Gateway (`http://127.0.0.1:4000/v1`, `maestro-primary`) with strict non-bypass failure (never falling back silently to direct NVIDIA NIM keys), support configured endpoint/alias cascades with automatic failover on HTTP/timeout/empty-content errors (short-circuiting remaining aliases on `ConnectError` for the same unreachable gateway), strip `<think>` blocks and Markdown fences, and validate responses against Pydantic v2 schemas.
+The system SHALL discover permitted canonical `provider/model` identifiers dynamically from the local LiteLLM Gateway (`GET http://127.0.0.1:4000/v1/models`) using the virtual key (`PR_ANALYSER_LITELLM_API_KEY` / `LITELLM_API_KEY`) with strict non-bypass failure (never falling back silently to direct NVIDIA NIM keys and failing explicitly when `/v1/models` returns zero permitted models), rank available models by application preference (plus optional `PR_ANALYSER_LITELLM_PREFERRED_MODELS` hints), cascade locally across permitted endpoints on HTTP/timeout/empty-content errors (short-circuiting remaining endpoints on `ConnectError` for the same unreachable gateway), strip `<think>` blocks and Markdown fences, and validate responses against Pydantic v2 schemas.
 
 #### Scenario: Primary Fails and Fallback Returns `<think>`-Wrapped JSON
 - **GIVEN** a primary endpoint returning HTTP 503 and a fallback endpoint returning `<think>reasoning</think>\n```json\n{...}\n````

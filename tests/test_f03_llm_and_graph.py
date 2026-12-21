@@ -457,6 +457,7 @@ def test_cascading_client_defaults_to_litellm_gateway_with_virtual_key(
         "LITELLM_BASE_URL",
         "PR_ANALYSER_LITELLM_MODEL",
         "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_PREFERRED_MODELS",
         "PR_ANALYSER_LITELLM_TIMEOUT",
         "OPENAI_API_KEY",
         "PR_ANALYSER_LLM_MODEL",
@@ -465,7 +466,25 @@ def test_cascading_client_defaults_to_litellm_gateway_with_virtual_key(
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("PR_ANALYSER_LITELLM_API_KEY", "sk-litellmVirtualKey123456")
 
+    captured_get_requests: list[dict[str, Any]] = []
     captured_requests: list[dict[str, Any]] = []
+
+    def fake_get(
+        url: str,
+        *,
+        headers: dict[str, str],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        captured_get_requests.append({"url": url, "headers": headers, "timeout": timeout})
+        return _FakeHTTPResponse(
+            200,
+            {
+                "data": [
+                    {"id": "z-ai/glm-5.3-flash"},
+                    {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+                ]
+            },
+        )
 
     def fake_post(
         url: str,
@@ -495,7 +514,7 @@ def test_cascading_client_defaults_to_litellm_gateway_with_virtual_key(
             },
         )
 
-    client = CascadingLLMClient(http_post=fake_post, env_files=[])
+    client = CascadingLLMClient(http_post=fake_post, http_get=fake_get, env_files=[])
     report, metrics = client.generate_structured(
         system_prompt="Security review",
         user_prompt="Clean diff",
@@ -504,11 +523,14 @@ def test_cascading_client_defaults_to_litellm_gateway_with_virtual_key(
     )
 
     assert isinstance(report, SpecialistReport)
+    assert len(captured_get_requests) == 1
+    assert captured_get_requests[0]["url"] == "http://127.0.0.1:4000/v1/models"
+    assert captured_get_requests[0]["headers"]["Authorization"] == "Bearer sk-litellmVirtualKey123456"
     assert len(captured_requests) == 1
     req = captured_requests[0]
     assert req["url"] == "http://127.0.0.1:4000/v1/chat/completions"
     assert req["headers"]["Authorization"] == "Bearer sk-litellmVirtualKey123456"
-    assert req["json"]["model"] == "maestro-primary"
+    assert req["json"]["model"] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert req["json"]["chat_template_kwargs"] == {"enable_thinking": False}
     assert metrics.model_used == "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
@@ -567,6 +589,8 @@ def test_cascading_client_short_circuits_same_base_url_on_connect_error_without_
         "PR_ANALYSER_LITELLM_BASE_URL",
         "LITELLM_BASE_URL",
         "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_PREFERRED_MODELS",
         "PR_ANALYSER_LITELLM_TIMEOUT",
         "OPENAI_API_KEY",
         "PR_ANALYSER_LLM_MODEL",
@@ -576,12 +600,20 @@ def test_cascading_client_short_circuits_same_base_url_on_connect_error_without_
 
     secret_key = "sk-secretLiteLLMKey999999"
     monkeypatch.setenv("PR_ANALYSER_LITELLM_API_KEY", secret_key)
-    monkeypatch.setenv(
-        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
-        "maestro-fallback-1,maestro-fallback-2",
-    )
 
     call_count = 0
+
+    def fake_get(url: str, *, headers: dict[str, str], timeout: int) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        return _FakeHTTPResponse(
+            200,
+            {
+                "data": [
+                    {"id": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
+                    {"id": "z-ai/glm-5.3-flash"},
+                ]
+            },
+        )
 
     def fake_post(
         url: str,
@@ -595,7 +627,7 @@ def test_cascading_client_short_circuits_same_base_url_on_connect_error_without_
         call_count += 1
         raise httpx.ConnectError(f"Connection refused for {secret_key}")
 
-    client = CascadingLLMClient(http_post=fake_post, env_files=[])
+    client = CascadingLLMClient(http_post=fake_post, http_get=fake_get, env_files=[])
     with pytest.raises(RuntimeError) as exc_info:
         client.generate_structured(
             system_prompt="sys",
@@ -606,6 +638,192 @@ def test_cascading_client_short_circuits_same_base_url_on_connect_error_without_
 
     msg = str(exc_info.value)
     assert call_count == 1
+    assert secret_key not in msg
+    assert "[REDACTED_SECRET]" in msg
+
+
+def test_cascading_client_litellm_empty_catalog_fails_without_nvidia_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for var in (
+        "LITELLM_API_KEY",
+        "PR_ANALYSER_LITELLM_BASE_URL",
+        "LITELLM_BASE_URL",
+        "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_PREFERRED_MODELS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PR_ANALYSER_LITELLM_API_KEY", "sk-litellmEmptyKey123456")
+
+    tmp_maestro_env = tmp_path / ".env"
+    tmp_maestro_env.write_text("NVIDIA_API_KEY=nvapi-shouldNeverBeUsed99999\n", encoding="utf-8")
+
+    post_calls = 0
+
+    def fake_get(url: str, *, headers: dict[str, str], timeout: int) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        return _FakeHTTPResponse(200, {"data": []})
+
+    def fake_post(*args: Any, **kwargs: Any) -> _FakeHTTPResponse:
+        nonlocal post_calls
+        del args, kwargs
+        post_calls += 1
+        return _FakeHTTPResponse(200, {})
+
+    client = CascadingLLMClient(http_post=fake_post, http_get=fake_get, env_files=[tmp_maestro_env])
+    with pytest.raises(RuntimeError, match="permitted"):
+        client.generate_structured(
+            system_prompt="sys",
+            user_prompt="usr",
+            response_model=SpecialistReport,
+            node_name="specialist:security",
+        )
+    assert post_calls == 0
+
+
+def test_cascading_client_litellm_unknown_new_model_and_preferred_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "LITELLM_API_KEY",
+        "PR_ANALYSER_LITELLM_BASE_URL",
+        "LITELLM_BASE_URL",
+        "PR_ANALYSER_LITELLM_MODEL",
+        "PR_ANALYSER_LITELLM_FALLBACK_MODELS",
+        "PR_ANALYSER_LITELLM_PREFERRED_MODELS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PR_ANALYSER_LITELLM_API_KEY", "sk-litellmCustomKey123456")
+    monkeypatch.setenv(
+        "PR_ANALYSER_LITELLM_PREFERRED_MODELS",
+        "anthropic/claude-sonnet-4, forbidden/model-not-in-catalog",
+    )
+
+    attempted_models: list[str] = []
+
+    def fake_get(url: str, *, headers: dict[str, str], timeout: int) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        return _FakeHTTPResponse(
+            200,
+            {
+                "data": [
+                    {"id": "z-ai/glm-5.3-flash"},
+                    {"id": "anthropic/claude-sonnet-4"},
+                    {"id": "acme/brand-new-model"},
+                ]
+            },
+        )
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        model = json["model"]
+        attempted_models.append(model)
+        if model == "anthropic/claude-sonnet-4":
+            return _FakeHTTPResponse(503, {"error": "busy"})
+        return _FakeHTTPResponse(
+            200,
+            {
+                "model": model,
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"domain": "testing", "summary": "Fallback to GLM", "findings": [], "confidence": 0.9}'
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            },
+        )
+
+    client = CascadingLLMClient(http_post=fake_post, http_get=fake_get, env_files=[])
+    report, metrics = client.generate_structured(
+        system_prompt="Testing",
+        user_prompt="Diff",
+        response_model=SpecialistReport,
+        node_name="specialist:testing",
+    )
+
+    assert isinstance(report, SpecialistReport)
+    assert attempted_models == ["anthropic/claude-sonnet-4", "z-ai/glm-5.3-flash"]
+    assert metrics.fallback_used is True
+    assert metrics.model_used == "z-ai/glm-5.3-flash"
+
+    # Also verify a single brand-new unknown model without hints works seamlessly
+    monkeypatch.delenv("PR_ANALYSER_LITELLM_PREFERRED_MODELS", raising=False)
+    attempted_single: list[str] = []
+
+    def fake_get_single(url: str, *, headers: dict[str, str], timeout: int) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        return _FakeHTTPResponse(200, {"data": [{"id": "acme/brand-new-model"}]})
+
+    def fake_post_single(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: int,
+    ) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        attempted_single.append(json["model"])
+        return _FakeHTTPResponse(
+            200,
+            {
+                "model": json["model"],
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"domain": "testing", "summary": "Brand new model OK", "findings": [], "confidence": 0.92}'
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            },
+        )
+
+    client_single = CascadingLLMClient(
+        http_post=fake_post_single, http_get=fake_get_single, env_files=[]
+    )
+    report_s, metrics_s = client_single.generate_structured(
+        system_prompt="Testing",
+        user_prompt="Diff",
+        response_model=SpecialistReport,
+        node_name="specialist:testing",
+    )
+    assert report_s.summary == "Brand new model OK"
+    assert attempted_single == ["acme/brand-new-model"]
+    assert metrics_s.model_used == "acme/brand-new-model"
+
+
+def test_cascading_client_litellm_http_get_connect_error_scrubs_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_key = "sk-secretGetErrorKey999999"
+    monkeypatch.setenv("PR_ANALYSER_LITELLM_API_KEY", secret_key)
+
+    def fake_get(url: str, *, headers: dict[str, str], timeout: int) -> _FakeHTTPResponse:
+        del url, headers, timeout
+        raise httpx.ConnectError(f"GET /models refused for {secret_key}")
+
+    def fake_post(*args: Any, **kwargs: Any) -> _FakeHTTPResponse:
+        raise AssertionError("http_post must not be called when catalog discovery fails")
+
+    client = CascadingLLMClient(http_post=fake_post, http_get=fake_get, env_files=[])
+    with pytest.raises(RuntimeError) as exc_info:
+        client.generate_structured(
+            system_prompt="sys",
+            user_prompt="usr",
+            response_model=SpecialistReport,
+            node_name="specialist:security",
+        )
+    msg = str(exc_info.value)
     assert secret_key not in msg
     assert "[REDACTED_SECRET]" in msg
 

@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-20 (Canonical LiteLLM `/v1/models` Dynamic Discovery Migration)
+
+### Changed
+- **Dynamic LiteLLM Catalog Discovery ([`src/pr_analyser/llm/client.py`](../src/pr_analyser/llm/client.py)):**
+  - Replaced hardcoded positional LiteLLM aliases (`maestro-primary`, `maestro-fallback-1..3`, now tracked in `_LEGACY_LITELLM_ALIASES`) with dynamic `GET /v1/models` discovery scoped to `PR_ANALYSER_LITELLM_API_KEY` (60s catalog TTL).
+  - Ranked permitted canonical `provider/model` identifiers via `_PR_ANALYSER_MODEL_PREFERENCES` (`nvidia/nemotron-3.5-lightning-30b-a3b` -> `qwen/qwen4-35b-a3b` -> `nvidia/nemotron-3.5-super-vl-120b-a12b` -> `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` -> `poolside/laguna-xs-2.1`) while preserving strict non-bypass isolation from direct `NVIDIA_API_*` keys.
+  - Updated `_is_nemotron_model()` to match canonical `"nemotron"` identifiers directly and synchronized `.env.example`, `README.md`, `docs/architecture.md`, `docs/sdd_specs.md`, `docs/GUIA_PIPELINE_PR_ANALYSER.md`, `src/pr_analyser/llm/README.md`, and `tests/test_f03_llm_and_graph.py`.
+
 ## [1.2.0] - 2026-12-14 (Harness Hardening, Scoped RAG, Line-Accurate Validator & Manual Sticky Re-Comment)
 
 ### Added

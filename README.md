@@ -72,7 +72,7 @@ flowchart TD
    - **Hardened Git Cache & Zero-PII (`RepoCache`, `pii_redactor.py`):** Uses `GIT_ASKPASS` + SSRF guards in `RepoCache`, redacts PEM/AWS/Slack/SendGrid/JWT secrets and Mod-11 validated CPFs, and scrubs `queue-status` output.
    - **Smart Diff Budgeting:** Preserves 100% file `--numstat`/`--name-status` metadata while filtering bulk vendor/compiled paths (e.g., `.agents_export/`, `html_compiled/`) and prioritizing `src/`, `scripts/`, `Dockerfile*`, and `tests/` inside a `24,000`-char diff budget.
 4. **Local LiteLLM Gateway & Durable HITL (`src/pr_analyser/llm/`, `SqliteSaver`):**
-   - Routes LLM requests through the local Maestro LiteLLM Gateway (`http://127.0.0.1:4000/v1`, virtual key via `PR_ANALYSER_LITELLM_API_KEY`) with automatic server-side cascade (`maestro-primary` -> `maestro-fallback-1..3`), optional client-side alias fallback (`PR_ANALYSER_LITELLM_FALLBACK_MODELS`), CI `OPENAI_API_KEY` override, `<think>` block stripping, and Pydantic schema retries (strict non-bypass policy: never falls back to direct NVIDIA NIM keys).
+   - Discovers permitted canonical `provider/model` endpoints dynamically from the local Maestro LiteLLM Gateway (`GET http://127.0.0.1:4000/v1/models`, virtual key via `PR_ANALYSER_LITELLM_API_KEY`), ranks them by code-review suitability (plus optional `PR_ANALYSER_LITELLM_PREFERRED_MODELS` hints) with client-side failover cascade across permitted models, CI `OPENAI_API_KEY` override, `<think>` block stripping, and Pydantic schema retries (strict non-bypass policy: never falls back to direct NVIDIA NIM keys).
    - Persists checkpoints per `thread_id` in `SqliteSaver` (drop-in compatible with `PostgresSaver`) and supports `interrupt()` / `Command(resume=...)` Human-in-the-Loop review gates.
 
 ---

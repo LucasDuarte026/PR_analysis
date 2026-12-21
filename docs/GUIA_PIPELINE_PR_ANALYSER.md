@@ -293,13 +293,11 @@ O worker lê até **6 arquivos `.py` alterados** direto do `worktree` usando `Sn
 - **`user_prompt`:** empilha em seções estruturadas `pr_meta`, `changed_files`, `harness_report`, `injection_warnings`, os 4 chunks do RAG, o resumo AST e o `redacted_diff`.
 
 #### Etapa D — Chamada ao LLM via Gateway LiteLLM Local (`llm/client.py`)
-As chamadas saem do `CascadingLLMClient` para o **LiteLLM Gateway local** (`http://127.0.0.1:4000/v1`, autenticado pela chave virtual `PR_ANALYSER_LITELLM_API_KEY`), que administra o roteamento e o **fallback automático em cascata** entre os modelos configurados no gateway (com política *non-bypass*, sem fallback direto para chaves NVIDIA NIM no cliente):
-1. `maestro-primary` (`nvidia/nemotron-3.5-lightning-30b-a3b`)
-2. `maestro-fallback-1` (`nvidia/nemotron-3.5-super-vl-120b-a12b`)
-3. `maestro-fallback-2` (`mistralai/mistral-large-4-1t-a52b`)
-4. `maestro-fallback-3` (`z-ai/glm-5.3-flash`)
+As chamadas saem do `CascadingLLMClient` para o **LiteLLM Gateway local** (`http://127.0.0.1:4000/v1`, autenticado pela chave virtual `PR_ANALYSER_LITELLM_API_KEY`). O gateway atua como catálogo centralizado e cofre de credenciais usando nomes canônicos `provider/model`:
+- O cliente consulta `GET /v1/models` com sua Virtual Key para descobrir quais modelos tem permissão de enxergar (1, 2, N ou todos), sem depender de aliases fixos como `maestro-primary`.
+- Os modelos permitidos são ordenados pela preferência nativa do `PR_analyser` (priorizando `nvidia/nemotron-3.5-super-vl-120b-a12b`, `mistralai/mistral-large-4-1t-a52b`, `nvidia/nemotron-3.5-lightning-30b-a3b`, `z-ai/glm-5.3-flash` e incluindo automaticamente qualquer modelo novo liberado na UI), com política estrita *non-bypass* (sem fallback direto para chaves NVIDIA NIM).
 
-O cliente também permite configurar o modelo principal via `PR_ANALYSER_LITELLM_MODEL` (e aliases extras opcionais via `PR_ANALYSER_LITELLM_FALLBACK_MODELS`) no `.env`, além do override `OPENAI_API_KEY` para CI. Antes de qualquer requisição HTTP sair da máquina, o `CascadingLLMClient` passa `redact_pii_and_secrets()` **uma segunda vez** (dupla barreira Zero-PII), remove blocos `<think>...</think>` da resposta e valida o JSON no contrato Pydantic `SpecialistReport`. No modo `--offline`, entra o `DeterministicHeuristicLLMClient` local sem rede.
+O cliente também aceita hints opcionais via `PR_ANALYSER_LITELLM_PREFERRED_MODELS` no `.env`, além do override `OPENAI_API_KEY` para CI. Antes de qualquer requisição HTTP sair da máquina, o `CascadingLLMClient` passa `redact_pii_and_secrets()` **uma segunda vez** (dupla barreira Zero-PII), remove blocos `<think>...</think>` da resposta e valida o JSON no contrato Pydantic `SpecialistReport`. No modo `--offline`, entra o `DeterministicHeuristicLLMClient` local sem rede.
 
 #### Exemplo Prático no PR #1 (`reports/pr_01_review.md`)
 No PR #1, os 3 ramos paralelos devolveram achados complementares que um único prompt dificilmente separaria com a mesma clareza:

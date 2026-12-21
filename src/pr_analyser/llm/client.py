@@ -28,8 +28,23 @@ _PROJECT_ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
 _MAESTRO_ENV_PATH = Path("/home/luska/Documents/projects/Maestro/.env")
 
 DEFAULT_LITELLM_BASE_URL = "http://127.0.0.1:4000/v1"
-DEFAULT_LITELLM_MODEL = "maestro-primary"
 DEFAULT_LITELLM_TIMEOUT_SECONDS = 120
+DEFAULT_LITELLM_CATALOG_TTL_SECONDS = 60.0
+
+_LEGACY_LITELLM_ALIASES = frozenset({
+    "maestro-primary",
+    "maestro-fallback-1",
+    "maestro-fallback-2",
+    "maestro-fallback-3",
+})
+
+_PR_ANALYSER_MODEL_PREFERENCES: tuple[str, ...] = (
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "qwen/qwen4-35b-a3b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "poolside/laguna-xs-2.1",
+)
 
 
 def extract_json_payload(raw_text: str) -> dict[str, Any]:
@@ -100,12 +115,8 @@ class LLMProtocol(Protocol):
 
 
 def _is_nemotron_model(model_name: str) -> bool:
-    """Return True when the model or LiteLLM alias routes to a Nemotron thinking model."""
-    normalized = model_name.strip()
-    return "nemotron" in normalized.lower() or normalized in {
-        "maestro-primary",
-        "maestro-fallback-1",
-    }
+    """Return True when the model identifier routes to a Nemotron thinking model."""
+    return "nemotron" in model_name.strip().lower()
 
 
 def _parse_positive_int(raw_value: str | None, default: int) -> int:
@@ -118,35 +129,52 @@ def _parse_positive_int(raw_value: str | None, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
-def _build_litellm_endpoints(
-    base_url: str | None = None,
-    primary_model: str | None = None,
-    fallback_models_csv: str | None = None,
-    timeout_raw: str | None = None,
-) -> list[ModelEndpointConfig]:
-    """Build ordered LiteLLM Gateway endpoint configurations."""
-    resolved_base_url = (base_url or DEFAULT_LITELLM_BASE_URL).strip().rstrip("/")
-    if not resolved_base_url:
-        resolved_base_url = DEFAULT_LITELLM_BASE_URL
-
-    resolved_primary = (primary_model or DEFAULT_LITELLM_MODEL).strip() or DEFAULT_LITELLM_MODEL
-    timeout_seconds = _parse_positive_int(timeout_raw, DEFAULT_LITELLM_TIMEOUT_SECONDS)
-
-    models: list[str] = [resolved_primary]
-    seen: set[str] = {resolved_primary}
-    if fallback_models_csv:
-        for item in fallback_models_csv.split(","):
+def _parse_preferred_hints(*raw_values: str | None) -> list[str]:
+    """Parse comma-separated preferred model hints, discarding legacy positional aliases."""
+    hints: list[str] = []
+    for raw in raw_values:
+        if not raw:
+            continue
+        for item in raw.split(","):
             candidate = item.strip()
-            if candidate and candidate not in seen:
-                models.append(candidate)
-                seen.add(candidate)
+            if not candidate or candidate in _LEGACY_LITELLM_ALIASES:
+                continue
+            if candidate not in hints:
+                hints.append(candidate)
+    return hints
 
+
+def _rank_litellm_models(
+    available_models: Sequence[str],
+    preferred_hints: Sequence[str] = (),
+) -> list[str]:
+    """Order permitted LiteLLM models by optional env hints, PR review preferences, then new models."""
+    available_set = set(available_models)
+    ordered: list[str] = []
+    for model_name in preferred_hints:
+        if model_name in available_set and model_name not in ordered:
+            ordered.append(model_name)
+    for model_name in _PR_ANALYSER_MODEL_PREFERENCES:
+        if model_name in available_set and model_name not in ordered:
+            ordered.append(model_name)
+    for model_name in available_models:
+        if model_name not in ordered:
+            ordered.append(model_name)
+    return ordered
+
+
+def _build_litellm_endpoints_from_models(
+    models: Sequence[str],
+    base_url: str,
+    timeout_seconds: int,
+) -> list[ModelEndpointConfig]:
+    """Construct ModelEndpointConfig entries for permitted LiteLLM models."""
     return [
         ModelEndpointConfig(
             model=model_name,
             api_key_env="PR_ANALYSER_LITELLM_API_KEY",
             fallback_env="LITELLM_API_KEY",
-            base_url=resolved_base_url,
+            base_url=base_url,
             timeout_seconds=timeout_seconds,
             disable_thinking=_is_nemotron_model(model_name),
             max_tokens=8192,
@@ -170,8 +198,11 @@ def _merge_redaction_counts(
     return {key: int(first.get(key, 0)) + int(second.get(key, 0)) for key in sorted(keys)}
 
 
-def _sanitize_error_message(exc: Exception | str) -> str:
-    scrubbed = redact_pii_and_secrets(str(exc)).redacted_text
+def _sanitize_error_message(exc: Exception | str, secret: str | None = None) -> str:
+    raw = str(exc)
+    if secret:
+        raw = raw.replace(secret, "[REDACTED_SECRET]")
+    scrubbed = redact_pii_and_secrets(raw).redacted_text
     return scrubbed.replace("\n", " ").strip()[:180]
 
 
@@ -182,12 +213,20 @@ class CascadingLLMClient:
         self,
         endpoints: Sequence[ModelEndpointConfig] | None = None,
         http_post: Callable[..., Any] | None = None,
+        http_get: Callable[..., Any] | None = None,
         env_files: Sequence[Path] | None = None,
     ) -> None:
         self._env_files: tuple[Path, ...] = (
             tuple(env_files) if env_files is not None else _default_env_files()
         )
         self._http_post: Callable[..., Any] = http_post if http_post is not None else httpx.post
+        self._http_get: Callable[..., Any] = http_get if http_get is not None else httpx.get
+        self._litellm_dynamic_mode: bool = False
+        self._litellm_base_url: str = DEFAULT_LITELLM_BASE_URL
+        self._litellm_timeout_seconds: int = DEFAULT_LITELLM_TIMEOUT_SECONDS
+        self._litellm_preferred_hints: list[str] = []
+        self._litellm_cached_at: float | None = None
+        self._litellm_cached_endpoints: list[ModelEndpointConfig] = []
 
         if endpoints is not None:
             self.endpoints: list[ModelEndpointConfig] = list(endpoints)
@@ -244,20 +283,26 @@ class CascadingLLMClient:
                     for idx, model_name in enumerate(override_models)
                 ]
             else:
-                litellm_base_url = self._read_credential_var(
-                    "PR_ANALYSER_LITELLM_BASE_URL"
-                ) or self._read_credential_var("LITELLM_BASE_URL")
-                litellm_model = self._read_credential_var("PR_ANALYSER_LITELLM_MODEL")
-                litellm_fallbacks = self._read_credential_var(
-                    "PR_ANALYSER_LITELLM_FALLBACK_MODELS"
+                litellm_base_url = (
+                    self._read_credential_var("PR_ANALYSER_LITELLM_BASE_URL")
+                    or self._read_credential_var("LITELLM_BASE_URL")
+                    or DEFAULT_LITELLM_BASE_URL
+                ).strip().rstrip("/")
+                if not litellm_base_url:
+                    litellm_base_url = DEFAULT_LITELLM_BASE_URL
+                litellm_timeout = _parse_positive_int(
+                    self._read_credential_var("PR_ANALYSER_LITELLM_TIMEOUT"),
+                    DEFAULT_LITELLM_TIMEOUT_SECONDS,
                 )
-                litellm_timeout = self._read_credential_var("PR_ANALYSER_LITELLM_TIMEOUT")
-                self.endpoints = _build_litellm_endpoints(
-                    base_url=litellm_base_url,
-                    primary_model=litellm_model,
-                    fallback_models_csv=litellm_fallbacks,
-                    timeout_raw=litellm_timeout,
+                self._litellm_dynamic_mode = True
+                self._litellm_base_url = litellm_base_url
+                self._litellm_timeout_seconds = litellm_timeout
+                self._litellm_preferred_hints = _parse_preferred_hints(
+                    self._read_credential_var("PR_ANALYSER_LITELLM_PREFERRED_MODELS"),
+                    self._read_credential_var("PR_ANALYSER_LITELLM_MODEL"),
+                    self._read_credential_var("PR_ANALYSER_LITELLM_FALLBACK_MODELS"),
                 )
+                self.endpoints = []
 
     def _read_credential_var(
         self,
@@ -297,6 +342,77 @@ class CascadingLLMClient:
             f"```json\n{schema_json}\n```"
         )
 
+    def _resolve_active_endpoints(self, force_refresh: bool = False) -> list[ModelEndpointConfig]:
+        if not self._litellm_dynamic_mode:
+            return self.endpoints
+
+        api_key = self._read_credential_var(
+            "PR_ANALYSER_LITELLM_API_KEY"
+        ) or self._read_credential_var("LITELLM_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "All 0 LLM endpoint(s) failed: missing API key (PR_ANALYSER_LITELLM_API_KEY)"
+            )
+
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._litellm_cached_at is not None
+            and self._litellm_cached_endpoints
+            and (now - self._litellm_cached_at) < DEFAULT_LITELLM_CATALOG_TTL_SECONDS
+        ):
+            return self._litellm_cached_endpoints
+
+        catalog_url = f"{self._litellm_base_url}/models"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+        }
+        try:
+            response = self._http_get(
+                catalog_url,
+                headers=headers,
+                timeout=min(self._litellm_timeout_seconds, 10),
+            )
+            status_code = int(getattr(response, "status_code", 200))
+            if status_code >= 400:
+                raise RuntimeError(
+                    f"LiteLLM catalog discovery failed ({catalog_url}): HTTP {status_code}"
+                )
+            body = response.json()
+            data = body.get("data", []) if isinstance(body, dict) else []
+            discovered: list[str] = []
+            if isinstance(data, list):
+                for entry in data:
+                    if not isinstance(entry, dict):
+                        continue
+                    model_id = str(entry.get("id") or "").strip()
+                    if model_id and model_id not in discovered:
+                        discovered.append(model_id)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                f"LiteLLM catalog discovery failed ({catalog_url}): "
+                f"{_sanitize_error_message(exc, api_key)}"
+            ) from exc
+
+        ranked = _rank_litellm_models(discovered, self._litellm_preferred_hints)
+        if not ranked:
+            raise RuntimeError(
+                "LiteLLM gateway returned no permitted models from /v1/models."
+            )
+
+        resolved = _build_litellm_endpoints_from_models(
+            ranked,
+            base_url=self._litellm_base_url,
+            timeout_seconds=self._litellm_timeout_seconds,
+        )
+        self._litellm_cached_at = now
+        self._litellm_cached_endpoints = resolved
+        self.endpoints = resolved
+        return resolved
+
     def generate_structured(
         self,
         system_prompt: str,
@@ -306,6 +422,7 @@ class CascadingLLMClient:
         max_parse_retries: int = 2,
     ) -> tuple[T, TelemetryMetrics]:
         """Scrub PII/secrets, cascade across endpoints, and return validated Pydantic output."""
+        active_endpoints = self._resolve_active_endpoints()
         augmented_system = self._build_system_prompt(system_prompt, response_model)
 
         sys_redaction = redact_pii_and_secrets(augmented_system)
@@ -320,7 +437,7 @@ class CascadingLLMClient:
         failure_summaries: list[str] = []
         unreachable_base_urls: set[str] = set()
 
-        for idx, endpoint in enumerate(self.endpoints):
+        for idx, endpoint in enumerate(active_endpoints):
             normalized_base_url = endpoint.base_url.rstrip("/")
             if normalized_base_url in unreachable_base_urls:
                 failure_summaries.append(
@@ -422,18 +539,18 @@ class CascadingLLMClient:
                     if isinstance(exc, (httpx.ConnectError, ConnectionError)):
                         unreachable_base_urls.add(normalized_base_url)
                     failure_summaries.append(
-                        f"{endpoint.model}: transport error ({_sanitize_error_message(exc)})"
+                        f"{endpoint.model}: transport error ({_sanitize_error_message(exc, api_key)})"
                     )
                     break
 
                 except (KeyError, IndexError, TypeError) as exc:
                     failure_summaries.append(
-                        f"{endpoint.model}: malformed envelope ({_sanitize_error_message(exc)})"
+                        f"{endpoint.model}: malformed envelope ({_sanitize_error_message(exc, api_key)})"
                     )
                     break
 
         joined = "; ".join(failure_summaries) if failure_summaries else "no endpoints configured"
-        raise RuntimeError(f"All {len(self.endpoints)} LLM endpoint(s) failed: {joined}")
+        raise RuntimeError(f"All {len(active_endpoints)} LLM endpoint(s) failed: {joined}")
 
 
 def _extract_json_section(text: str, section_name: str, default: Any) -> Any:

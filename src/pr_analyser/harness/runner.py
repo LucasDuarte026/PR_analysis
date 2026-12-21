@@ -1026,17 +1026,22 @@ class DeterministicHarnessRunner:
                     )
                 )
 
+        cmd = [
+            ss_bin,
+            "scan",
+            str(skills_dir),
+            "--recursive",
+            "--no-llm",
+            "--format",
+            "json",
+        ]
+        baseline_file = snapshot.worktree_path / ".agents" / ".skillspector-baseline.yaml"
+        if baseline_file.is_file() and not baseline_file.is_symlink():
+            cmd.extend(["--baseline", str(baseline_file)])
+
         try:
             proc = subprocess.run(
-                [
-                    ss_bin,
-                    "scan",
-                    str(skills_dir),
-                    "--recursive",
-                    "--no-llm",
-                    "--format",
-                    "json",
-                ],
+                cmd,
                 cwd=snapshot.worktree_path,
                 capture_output=True,
                 text=True,

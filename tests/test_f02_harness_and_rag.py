@@ -333,6 +333,52 @@ def test_harness_skillspector_flags_pycache_pollution(tmp_path: Path) -> None:
     assert any(f.title == "skill-pycache-pollution" for f in report.skills_result.findings)
 
 
+def test_harness_skillspector_uses_baseline_when_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    wt = tmp_path / "wt_baseline"
+    skill_dir = wt / ".agents" / "skills" / "demo_skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo_skill\ndescription: demo\n---\n# Demo\n",
+        encoding="utf-8",
+    )
+    baseline = wt / ".agents" / ".skillspector-baseline.yaml"
+    baseline.write_text("version: '1'\n", encoding="utf-8")
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"findings": []}', stderr="")
+
+    monkeypatch.setattr("pr_analyser.harness.runner._resolve_binary", lambda name: "/usr/bin/skillspector")
+    monkeypatch.setattr("pr_analyser.harness.runner.subprocess.run", fake_run)
+
+    snap = _make_snapshot(wt, changed_files=[".agents/skills/demo_skill/SKILL.md"])
+    runner = DeterministicHarnessRunner(
+        run_semgrep=False,
+        run_trufflehog=False,
+        run_skillspector=True,
+    )
+    runner._run_skillspector(snap)
+    assert len(captured_cmds) == 1
+    assert "--baseline" in captured_cmds[0]
+    assert str(baseline) in captured_cmds[0]
+
+    # Symlink baseline must be ignored
+    target = tmp_path / "outside.yaml"
+    target.write_text("version: '1'\n", encoding="utf-8")
+    baseline.unlink()
+    baseline.symlink_to(target)
+    captured_cmds.clear()
+    runner._run_skillspector(snap)
+    assert len(captured_cmds) == 1
+    assert "--baseline" not in captured_cmds[0]
+
+
 def test_harness_on_message_integration_pr1_readonly() -> None:
     if not MESSAGE_INTEGRATION_REPO.exists():
         pytest.skip("projects/message_integration repo not present")
